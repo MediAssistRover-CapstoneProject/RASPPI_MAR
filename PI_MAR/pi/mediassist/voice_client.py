@@ -210,8 +210,11 @@ class VoiceClient:
     def close(self):
         self.opener.close()
 
-    def staff_question(self, text):
-        payload=json.dumps({'question':text},ensure_ascii=False).encode()
+    def staff_question(self, text, staff_name=None, staff_intent=None):
+        body={'question':text}
+        if staff_name is not None and staff_intent is not None:
+            body.update(staffName=staff_name,staffIntent=staff_intent)
+        payload=json.dumps(body,ensure_ascii=False).encode()
         _,_,raw=self.request('/api/v1/pi/voice/staff-questions',payload,'application/json',timeout=8)
         value=self.value(raw)
         if (not isinstance(value,dict) or type(value.get('recognized')) is not bool

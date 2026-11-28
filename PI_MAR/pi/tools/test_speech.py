@@ -362,6 +362,64 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spoken[4],GOODBYE)
         ai.ask.assert_called_once()
 
+    async def test_ai_staff_reference_is_resolved_by_be_before_navigation(self):
+        from mediassist.voice_chat import conversation
+
+        ai=N(config={'stt_language':'auto'},marker=Path('unused'),
+             request=Mock(return_value={'state':'READY'}),
+             ask=Mock(return_value=dict(speech_text='Tôi sẽ kiểm tra.',action=None,end_session=False,
+                 staff_query=dict(intent='NAVIGATE',staff_name='Thanh',staff_type='STAFF'))))
+        endpoint='44444444-4444-4444-8444-444444444444'
+        be=N(staff_question=Mock(return_value=dict(recognized=True,code='STAFF_NAVIGATION_READY',
+             answer='Nhân viên Thanh đang trực tại Phòng điều dưỡng.',
+             endpointId=endpoint,destinationLabel='Phòng điều dưỡng')))
+        history=Mock();history.start.return_value='session'
+        actions=Mock();actions.pending=None
+        actions.prepare.side_effect=lambda action,interaction: action['confirmation_prompt']
+        actions.consume=AsyncMock(return_value=None)
+        with patch('mediassist.voice_chat.VoiceActions',return_value=actions),\
+             patch('mediassist.voice_chat.History',return_value=history),\
+             patch('mediassist.voice_chat.SpeechPlayer'),\
+             patch('mediassist.voice_chat.listen',new=AsyncMock(return_value=b'pcm')),\
+             patch('mediassist.voice_chat.transcribe',new=AsyncMock(return_value='Dẫn tôi đến đó')),\
+             patch('mediassist.voice_chat.say',new=AsyncMock()) as say:
+            self.assertFalse(await conversation({'speech':{}},'unused',max_turns=1,
+                initial_catalog={'endpoints':[]},log_transcripts=False,ai_client=ai,be_client=be))
+        be.staff_question.assert_called_once_with('Dẫn tôi đến đó',staff_name='Thanh',staff_intent='NAVIGATE')
+        action=actions.prepare.call_args.args[0]
+        self.assertEqual(action['endpoint_id'],endpoint)
+        self.assertEqual(action['staff_question'],'Dẫn tôi đến phòng của nhân viên Thanh')
+        self.assertIn('Bạn có muốn tôi dẫn đến đó không?',say.await_args_list[1].args[1])
+
+    async def test_polite_staff_navigation_goes_directly_to_live_duty(self):
+        from mediassist.voice_chat import conversation
+
+        ai=N(config={'stt_language':'auto'},marker=Path('unused'),
+             request=Mock(return_value={'state':'READY'}),ask=Mock(),
+             phrase_staff=Mock(return_value='Dạ, nhân viên Thanh đang trực ở Phòng điều dưỡng.'))
+        be=N(staff_question=Mock(return_value=dict(recognized=True,code='STAFF_NAVIGATION_READY',
+             answer='Nhân viên Thanh đang trực tại Phòng điều dưỡng.',
+             endpointId='44444444-4444-4444-8444-444444444444',
+             destinationLabel='Phòng điều dưỡng')))
+        history=Mock();history.start.return_value='session'
+        actions=Mock();actions.pending=None
+        actions.prepare.side_effect=lambda action,interaction: action['confirmation_prompt']
+        actions.consume=AsyncMock(return_value=None)
+        with patch('mediassist.voice_chat.VoiceActions',return_value=actions),\
+             patch('mediassist.voice_chat.History',return_value=history),\
+             patch('mediassist.voice_chat.SpeechPlayer'),\
+             patch('mediassist.voice_chat.listen',new=AsyncMock(return_value=b'pcm')),\
+             patch('mediassist.voice_chat.transcribe',new=AsyncMock(
+                 return_value='Bạn dẫn tôi đến phòng của nhân viên Thanh nhé')),\
+             patch('mediassist.voice_chat.say',new=AsyncMock()) as say:
+            self.assertFalse(await conversation({'speech':{}},'unused',max_turns=1,
+                initial_catalog={'endpoints':[]},log_transcripts=False,ai_client=ai,be_client=be))
+        be.staff_question.assert_called_once_with('Bạn dẫn tôi đến phòng của nhân viên Thanh nhé')
+        ai.ask.assert_not_called()
+        ai.phrase_staff.assert_called_once()
+        self.assertIn('Bạn có muốn tôi dẫn đến đó không?',say.await_args_list[1].args[1])
+        self.assertIn('Dạ, nhân viên Thanh đang trực',say.await_args_list[1].args[1])
+
 class VoiceNavigationConfirmationTests(unittest.IsolatedAsyncioTestCase):
     def catalog(self,state='READY',revision=1):
         return dict(robotAvailable=True,workflowPrepared=True,workflowOwnsInvite=False,
