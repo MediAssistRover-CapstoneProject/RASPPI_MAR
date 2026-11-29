@@ -17,6 +17,17 @@ from mediassist.step_contract import validate_step,validate_result,validate_comm
 PARAMS={'prompt_key':'DEMO_SPEAK','action':'SPEAK','data':{'text':'Xin chào. Robot đã nhận lệnh.','language_code':'vi'}}
 
 class SpeechTests(unittest.IsolatedAsyncioTestCase):
+    def test_ai_question_only_carries_voice_and_session_context(self):
+        from mediassist.voice_chat import AiClient
+
+        client=object.__new__(AiClient)
+        client.request=Mock(side_effect=lambda _path, body: dict(
+            session_id=body['session_id'],turn_id=body['turn_id'],
+            answer='Có 11 phòng.',speech_text='Có 11 phòng.'))
+        client.ask('session','Có bao nhiêu phòng?',[],None)
+        body=client.request.call_args.args[1]
+        assert 'rooms' not in body and 'destinations' not in body
+
     async def test_default_full_volume_preserves_pcm_and_explicit_volume_remains_configurable(self):
         import io,struct,wave
         audio=io.BytesIO()
@@ -331,12 +342,13 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
         ai=N(config={'stt_language':'auto'},marker=Path('unused'),
              request=Mock(return_value={'state':'READY'}),
              ask=Mock(side_effect=[
-                 dict(speech_text='Tôi sẽ kiểm tra.',action=None,end_session=False,
-                      staff_query=dict(intent='NAVIGATE',staff_name='Trung',staff_type='STAFF')),
+                 dict(speech_text='Nhân viên Trung đang trực tại phòng A.',end_session=False,
+                      action=dict(kind='NAVIGATE',endpoint_id='44444444-4444-4444-8444-444444444444',
+                                  destination_label='phòng A',staff_navigation=True,
+                                  staff_question='Dẫn tôi đến phòng của nhân viên Trung',
+                                  confirmation_prompt='Nhân viên Trung đang trực tại phòng A. Bạn có muốn tôi dẫn đến đó không?')),
                  dict(speech_text='Tôi đã nhận câu hỏi mới.',action=None,end_session=False)]))
-        be=N(staff_question=Mock(return_value=dict(recognized=True,code='STAFF_NAVIGATION_READY',
-             answer='Nhân viên Trung đang trực tại phòng A.',
-             endpointId='44444444-4444-4444-8444-444444444444',destinationLabel='phòng A')))
+        be=N(staff_question=Mock())
         history=Mock();history.start.return_value='session'
         actions=Mock();actions.pending=None
         def prepare(action,interaction):
@@ -365,17 +377,19 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spoken[4],GOODBYE)
         self.assertEqual(ai.ask.call_count,2)
 
-    async def test_ai_staff_reference_is_resolved_by_be_before_navigation(self):
+    async def test_ai_staff_navigation_is_forwarded_without_pi_reinterpreting_it(self):
         from mediassist.voice_chat import conversation
 
         ai=N(config={'stt_language':'auto'},marker=Path('unused'),
              request=Mock(return_value={'state':'READY'}),
-             ask=Mock(return_value=dict(speech_text='Tôi sẽ kiểm tra.',action=None,end_session=False,
-                 staff_query=dict(intent='NAVIGATE',staff_name='Thanh',staff_type='STAFF'))))
+             ask=Mock(return_value=dict(speech_text='Nhân viên Thanh đang trực tại Phòng điều dưỡng.',
+                 end_session=False,action=dict(kind='NAVIGATE',
+                 endpoint_id='44444444-4444-4444-8444-444444444444',
+                 destination_label='Phòng điều dưỡng',staff_navigation=True,
+                 staff_question='Dẫn tôi đến phòng của nhân viên Thanh',
+                 confirmation_prompt='Nhân viên Thanh đang trực tại Phòng điều dưỡng. Bạn có muốn tôi dẫn đến đó không?'))))
         endpoint='44444444-4444-4444-8444-444444444444'
-        be=N(staff_question=Mock(return_value=dict(recognized=True,code='STAFF_NAVIGATION_READY',
-             answer='Nhân viên Thanh đang trực tại Phòng điều dưỡng.',
-             endpointId=endpoint,destinationLabel='Phòng điều dưỡng')))
+        be=N(staff_question=Mock())
         history=Mock();history.start.return_value='session'
         actions=Mock();actions.pending=None
         actions.prepare.side_effect=lambda action,interaction: action['confirmation_prompt']
@@ -388,24 +402,45 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
              patch('mediassist.voice_chat.say',new=AsyncMock()) as say:
             self.assertFalse(await conversation({'speech':{}},'unused',max_turns=1,
                 initial_catalog={'endpoints':[]},log_transcripts=False,ai_client=ai,be_client=be))
-        be.staff_question.assert_called_once_with('Dẫn tôi đến đó',staff_name='Thanh',staff_intent='NAVIGATE')
+        be.staff_question.assert_not_called()
         action=actions.prepare.call_args.args[0]
         self.assertEqual(action['endpoint_id'],endpoint)
         self.assertEqual(action['staff_question'],'Dẫn tôi đến phòng của nhân viên Thanh')
         self.assertIn('Bạn có muốn tôi dẫn đến đó không?',say.await_args_list[1].args[1])
+
+    async def test_generic_staff_roster_answer_is_spoken_as_ai_returned_it(self):
+        from mediassist.voice_chat import conversation
+
+        ai=N(config={'stt_language':'auto'},marker=Path('unused'),
+             request=Mock(return_value={'state':'READY'}),
+             ask=Mock(return_value=dict(speech_text='Hiện tại có 1 nhân viên đang trực: Thanh ở Phòng điều dưỡng.',
+                                        action=None,end_session=False)))
+        be=N(staff_question=Mock())
+        history=Mock();history.start.return_value='session'
+        actions=Mock();actions.pending=None;actions.consume=AsyncMock(return_value=None)
+        with patch('mediassist.voice_chat.VoiceActions',return_value=actions),\
+             patch('mediassist.voice_chat.History',return_value=history),\
+             patch('mediassist.voice_chat.SpeechPlayer'),\
+             patch('mediassist.voice_chat.listen',new=AsyncMock(return_value=b'pcm')),\
+             patch('mediassist.voice_chat.transcribe',new=AsyncMock(return_value='Có ai đang trực không?')),\
+             patch('mediassist.voice_chat.say',new=AsyncMock()) as say:
+            self.assertFalse(await conversation({'speech':{}},'unused',max_turns=1,
+                initial_catalog={'endpoints':[]},log_transcripts=False,ai_client=ai,be_client=be))
+        be.staff_question.assert_not_called()
+        self.assertIn('Thanh ở Phòng điều dưỡng',say.await_args_list[1].args[1])
 
     async def test_polite_staff_navigation_is_interpreted_by_ai_then_verified_by_be(self):
         from mediassist.voice_chat import conversation
 
         ai=N(config={'stt_language':'auto'},marker=Path('unused'),
              request=Mock(return_value={'state':'READY'}),
-             ask=Mock(return_value=dict(speech_text='Tôi sẽ kiểm tra.',action=None,end_session=False,
-                 staff_query=dict(intent='NAVIGATE',staff_name='Thanh',staff_type='STAFF'))),
-             phrase_staff=Mock(return_value='Dạ, nhân viên Thanh đang trực ở Phòng điều dưỡng.'))
-        be=N(staff_question=Mock(return_value=dict(recognized=True,code='STAFF_NAVIGATION_READY',
-             answer='Nhân viên Thanh đang trực tại Phòng điều dưỡng.',
-             endpointId='44444444-4444-4444-8444-444444444444',
-             destinationLabel='Phòng điều dưỡng')))
+             ask=Mock(return_value=dict(speech_text='Dạ, nhân viên Thanh đang trực ở Phòng điều dưỡng.',
+                 end_session=False,action=dict(kind='NAVIGATE',
+                 endpoint_id='44444444-4444-4444-8444-444444444444',
+                 destination_label='Phòng điều dưỡng',staff_navigation=True,
+                 staff_question='Dẫn tôi đến phòng của nhân viên Thanh',
+                 confirmation_prompt='Dạ, nhân viên Thanh đang trực ở Phòng điều dưỡng. Bạn có muốn tôi dẫn đến đó không?'))))
+        be=N(staff_question=Mock())
         history=Mock();history.start.return_value='session'
         actions=Mock();actions.pending=None
         actions.prepare.side_effect=lambda action,interaction: action['confirmation_prompt']
@@ -420,9 +455,7 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await conversation({'speech':{}},'unused',max_turns=1,
                 initial_catalog={'endpoints':[]},log_transcripts=False,ai_client=ai,be_client=be))
         ai.ask.assert_called_once()
-        be.staff_question.assert_called_once_with('Bạn dẫn tôi đến phòng của nhân viên Thanh nhé',
-            staff_name='Thanh',staff_intent='NAVIGATE')
-        ai.phrase_staff.assert_called_once()
+        be.staff_question.assert_not_called()
         self.assertIn('Bạn có muốn tôi dẫn đến đó không?',say.await_args_list[1].args[1])
         self.assertIn('Dạ, nhân viên Thanh đang trực',say.await_args_list[1].args[1])
 
