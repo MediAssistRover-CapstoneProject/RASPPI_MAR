@@ -1,34 +1,28 @@
-"""Staff directory questions must reach the BE instead of document search."""
+"""Pi only acts on staff duty facts verified by the backend."""
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mediassist.voice_chat import staff_question_candidate
+from mediassist.voice_chat import staff_voice_result
 
 
 class StaffVoiceQuestionTests(unittest.TestCase):
-    def test_named_employee_existence_questions_use_backend(self):
-        for question in (
-            'Có nhân viên nào tên Trung không?',
-            'Có nhân viên Trung trong bệnh viện không?',
-            'Ở bệnh viện có nhân viên tên Thành hay không?',
-            'Có bác sĩ tên Thanh không?',
-        ):
-            with self.subTest(question=question):
-                self.assertTrue(staff_question_candidate(question))
+    def test_verified_destination_can_be_offered_for_confirmation(self):
+        result=staff_voice_result(dict(code='STAFF_NAVIGATION_READY',
+            answer='Nhân viên Thanh đang trực tại Phòng điều dưỡng.',
+            endpointId='44444444-4444-4444-8444-444444444444',
+            destinationLabel='Phòng điều dưỡng'),
+            'Bạn dẫn tôi đến phòng của nhân viên Thanh nhé')
+        self.assertEqual(result['action']['destination_label'],'Phòng điều dưỡng')
+        self.assertIn('Bạn có muốn tôi dẫn đến đó không?',result['action']['confirmation_prompt'])
 
-    def test_unrelated_hospital_questions_stay_with_ai(self):
-        for question in ('Xe lăn ở đâu?', 'Phòng điều dưỡng làm gì?'):
-            with self.subTest(question=question):
-                self.assertFalse(staff_question_candidate(question))
-
-    def test_named_staff_navigation_uses_live_duty(self):
-        self.assertTrue(staff_question_candidate('Dẫn tôi đến phòng của nhân viên Trung'))
-        self.assertTrue(staff_question_candidate('Đưa tôi đến phòng của bác sĩ Thanh'))
-        self.assertTrue(staff_question_candidate('Bạn dẫn tôi đến phòng của nhân viên Thanh nhé'))
-        self.assertTrue(staff_question_candidate('Làm ơn đưa tôi tới chỗ bác sĩ Thanh'))
-        self.assertFalse(staff_question_candidate('Dẫn tôi đến phòng lễ tân'))
+    def test_off_duty_staff_does_not_create_navigation_action(self):
+        result=staff_voice_result(dict(code='STAFF_OFF_DUTY',
+            answer='Nhân viên Thanh không trong ca trực.',
+            endpointId=None,destinationLabel=None),
+            'Cho mình gặp chị Thanh nhé')
+        self.assertIsNone(result['action'])
 
 
 if __name__ == '__main__':

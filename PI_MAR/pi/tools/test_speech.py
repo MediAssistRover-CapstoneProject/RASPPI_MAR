@@ -330,7 +330,10 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
         from mediassist.voice_chat import conversation,INTRO,GOODBYE
         ai=N(config={'stt_language':'auto'},marker=Path('unused'),
              request=Mock(return_value={'state':'READY'}),
-             ask=Mock(return_value=dict(speech_text='Tôi đã nhận câu hỏi mới.',action=None,end_session=False)))
+             ask=Mock(side_effect=[
+                 dict(speech_text='Tôi sẽ kiểm tra.',action=None,end_session=False,
+                      staff_query=dict(intent='NAVIGATE',staff_name='Trung',staff_type='STAFF')),
+                 dict(speech_text='Tôi đã nhận câu hỏi mới.',action=None,end_session=False)]))
         be=N(staff_question=Mock(return_value=dict(recognized=True,code='STAFF_NAVIGATION_READY',
              answer='Nhân viên Trung đang trực tại phòng A.',
              endpointId='44444444-4444-4444-8444-444444444444',destinationLabel='phòng A')))
@@ -360,7 +363,7 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spoken[2],'Được ạ. Bạn có cần tôi giúp gì thêm không?')
         self.assertEqual(spoken[3],'Tôi đã nhận câu hỏi mới.')
         self.assertEqual(spoken[4],GOODBYE)
-        ai.ask.assert_called_once()
+        self.assertEqual(ai.ask.call_count,2)
 
     async def test_ai_staff_reference_is_resolved_by_be_before_navigation(self):
         from mediassist.voice_chat import conversation
@@ -391,11 +394,13 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(action['staff_question'],'Dẫn tôi đến phòng của nhân viên Thanh')
         self.assertIn('Bạn có muốn tôi dẫn đến đó không?',say.await_args_list[1].args[1])
 
-    async def test_polite_staff_navigation_goes_directly_to_live_duty(self):
+    async def test_polite_staff_navigation_is_interpreted_by_ai_then_verified_by_be(self):
         from mediassist.voice_chat import conversation
 
         ai=N(config={'stt_language':'auto'},marker=Path('unused'),
-             request=Mock(return_value={'state':'READY'}),ask=Mock(),
+             request=Mock(return_value={'state':'READY'}),
+             ask=Mock(return_value=dict(speech_text='Tôi sẽ kiểm tra.',action=None,end_session=False,
+                 staff_query=dict(intent='NAVIGATE',staff_name='Thanh',staff_type='STAFF'))),
              phrase_staff=Mock(return_value='Dạ, nhân viên Thanh đang trực ở Phòng điều dưỡng.'))
         be=N(staff_question=Mock(return_value=dict(recognized=True,code='STAFF_NAVIGATION_READY',
              answer='Nhân viên Thanh đang trực tại Phòng điều dưỡng.',
@@ -414,8 +419,9 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
              patch('mediassist.voice_chat.say',new=AsyncMock()) as say:
             self.assertFalse(await conversation({'speech':{}},'unused',max_turns=1,
                 initial_catalog={'endpoints':[]},log_transcripts=False,ai_client=ai,be_client=be))
-        be.staff_question.assert_called_once_with('Bạn dẫn tôi đến phòng của nhân viên Thanh nhé')
-        ai.ask.assert_not_called()
+        ai.ask.assert_called_once()
+        be.staff_question.assert_called_once_with('Bạn dẫn tôi đến phòng của nhân viên Thanh nhé',
+            staff_name='Thanh',staff_intent='NAVIGATE')
         ai.phrase_staff.assert_called_once()
         self.assertIn('Bạn có muốn tôi dẫn đến đó không?',say.await_args_list[1].args[1])
         self.assertIn('Dạ, nhân viên Thanh đang trực',say.await_args_list[1].args[1])

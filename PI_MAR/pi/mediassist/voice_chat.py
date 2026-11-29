@@ -41,19 +41,6 @@ def goodbye(text):
         'khong can nua','thoi khong can nua','goodbye','bye','end conversation','stop chatting','no thank you')
 
 
-def staff_question_candidate(text):
-    plain=words(text)
-    doctor='bac si' in plain or plain.startswith('bs ') or ' bs ' in plain
-    person=doctor or 'nhan vien' in plain
-    staff_navigation=(person and ('phong' in plain or 'cho' in plain)
-                      and any(term in (' '+plain+' ') for term in
-                              (' dan ',' dua ',' den ',' toi ',' gap ',' huong dan ')))
-    return (person and (plain.startswith('co ') or any(term in plain for term in
-            ('phong nao','o dau','truc','check in','dang o','hien o','benh vien',' ten '))
-            or staff_navigation)
-            or 'ai dang truc' in plain or 'nhan vien nao dang truc' in plain)
-
-
 def staff_voice_result(staff_result,text,recheck_question=None,spoken=None):
     reply=spoken or staff_result['answer']
     endpoint_id=staff_result.get('endpointId')
@@ -817,34 +804,24 @@ async def _conversation(worker,config_path,start_now=True,once=True,max_turns=10
                             'cancel','cancel navigation','no','do not proceed'):
                         awaiting_more_help=True
                 else:
-                    staff_result=None
-                    if staff_question_candidate(text):
-                        try:staff_result=await asyncio.to_thread(be.staff_question,text)
-                        except (StepError,OSError):
-                            staff_result=dict(recognized=True,code='BE_UNAVAILABLE',
-                                answer='Tôi chưa kiểm tra được ca trực hiện tại. Bạn vui lòng hỏi Phòng lễ tân.')
-                    if staff_result and staff_result['recognized']:
-                        spoken=await phrase_staff(text,staff_result,turns)
-                        result=staff_voice_result(staff_result,text,spoken=spoken)
-                    else:
-                        result=await asyncio.to_thread(ai.ask,sid,text,turns,candidates,hospital_information_id)
-                        staff_query=result.get('staff_query')
-                        if isinstance(staff_query,dict) and staff_query.get('intent') in (
-                                'LOCATION','NAVIGATE','EXISTENCE','DUTY'):
-                            name=staff_query.get('staff_name')
-                            if isinstance(name,str) and name.strip():
-                                try:
-                                    staff_result=await asyncio.to_thread(be.staff_question,text,
-                                        staff_name=name,staff_intent=staff_query['intent'])
-                                except (StepError,OSError):
-                                    staff_result=dict(recognized=True,code='BE_UNAVAILABLE',
-                                        answer='Tôi chưa kiểm tra được ca trực hiện tại. Bạn vui lòng hỏi Phòng lễ tân.')
-                                if staff_result.get('recognized'):
-                                    label='bác sĩ' if staff_query.get('staff_type')=='DOCTOR' else 'nhân viên'
-                                    recheck=('Dẫn tôi đến phòng của '+label+' '+name
-                                             if staff_query['intent']=='NAVIGATE' else None)
-                                    spoken=await phrase_staff(text,staff_result,turns)
-                                    result=staff_voice_result(staff_result,text,recheck,spoken)
+                    result=await asyncio.to_thread(ai.ask,sid,text,turns,candidates,hospital_information_id)
+                    staff_query=result.get('staff_query')
+                    if isinstance(staff_query,dict) and staff_query.get('intent') in (
+                            'LOCATION','NAVIGATE','EXISTENCE','DUTY'):
+                        name=staff_query.get('staff_name')
+                        if isinstance(name,str) and name.strip():
+                            try:
+                                staff_result=await asyncio.to_thread(be.staff_question,text,
+                                    staff_name=name,staff_intent=staff_query['intent'])
+                            except (StepError,OSError):
+                                staff_result=dict(recognized=True,code='BE_UNAVAILABLE',
+                                    answer='Tôi chưa kiểm tra được ca trực hiện tại. Bạn vui lòng hỏi Phòng lễ tân.')
+                            if staff_result.get('recognized'):
+                                label='bác sĩ' if staff_query.get('staff_type')=='DOCTOR' else 'nhân viên'
+                                recheck=('Dẫn tôi đến phòng của '+label+' '+name
+                                         if staff_query['intent']=='NAVIGATE' else None)
+                                spoken=await phrase_staff(text,staff_result,turns)
+                                result=staff_voice_result(staff_result,text,recheck,spoken)
                     reply=result['speech_text']
                     if result.get('action'):
                         if result.get('answer_mode') in ('vector_store','generated','answer_cache'):
