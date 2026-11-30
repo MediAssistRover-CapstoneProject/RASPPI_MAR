@@ -594,15 +594,18 @@ class PatrolFallObserver:
             return
         self.health_at = now + 30.
         count = self.monitor_counts
+        observation_gates = self.observation.diagnostics() if getattr(self, 'observation', None) else {}
         logging.info('FALL_MONITOR_HEALTH submitted=%d ok=%d failed=%d no_frame=%d dropped=%d '
                      'last_ms=%d algorithm=%s preview_error=%s depth=%s people=%s tracked=%s '
-                     'suspected=%s overlay_sent=%d overlay_rejected=%d location_reason=%s location_metrics=%s',
+                     'suspected=%s overlay_sent=%d overlay_rejected=%d location_reason=%s location_metrics=%s '
+                     'observation_gates=%s',
                      count['submitted'], count['ok'], count['failed'], count['no_frame'], count['dropped'],
                      self.last_provider_ms, self.last_provider_algorithm,
                      getattr(preview, 'error', None), self.config.get('depth') is not None,
                      self.last_people,self.last_tracked,self.last_suspected,
                      self.overlay_published,self.overlay_rejected,self.location_reason,
-                     json.dumps(getattr(self,'location_diagnostics',{}),separators=(',',':')))
+                     json.dumps(getattr(self,'location_diagnostics',{}),separators=(',',':')),
+                     json.dumps(observation_gates,sort_keys=True,separators=(',',':')))
 
     async def monitor(self, worker):
         """Shared inference; only BE's scoped lease may suspend a patrol MOVE."""

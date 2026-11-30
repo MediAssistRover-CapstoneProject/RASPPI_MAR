@@ -5,6 +5,7 @@
 #include <queue>
 #include <string>
 #include <vector>
+#include "geometry_msgs/msg/pose_stamped.hpp"
 #include "nav2_core/global_planner.hpp"
 #include "nav2_core/exceptions.hpp"
 #include "nav2_util/node_utils.hpp"
@@ -24,9 +25,10 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
       return n->get_parameter(name+"."+key).as_double();
     };
     max_time_=param("max_planning_time",2.);rotation_cost_=param("rotation_cost",.10);
-    cost_penalty_=param("cost_penalty",.8);pivot_penalty_=param("pivot_penalty",.08);
+    cost_penalty_=param("cost_penalty",1.6);pivot_penalty_=param("pivot_penalty",.08);
     goal_tolerance_=param("goal_tolerance",.025);
-    direct_cost_threshold_=param("direct_cost_threshold",200.);
+    direct_cost_threshold_=param("direct_cost_threshold",160.);
+    turn_clearance_cells_=param("turn_clearance_cells",1.);
     nav2_util::declare_parameter_if_not_declared(n,name+".max_iterations",rclcpp::ParameterValue(200000));
     max_iterations_=n->get_parameter(name+".max_iterations").as_int();
     nav2_util::declare_parameter_if_not_declared(n,name+".respect_goal_heading",rclcpp::ParameterValue(false));
@@ -35,12 +37,15 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
         !std::isfinite(rotation_cost_) || rotation_cost_<=0. || !std::isfinite(cost_penalty_) || cost_penalty_<0. ||
         !std::isfinite(pivot_penalty_) || pivot_penalty_<0. || pivot_penalty_>1. ||
         !std::isfinite(goal_tolerance_) || goal_tolerance_<0. || goal_tolerance_>.05 ||
-        !std::isfinite(direct_cost_threshold_) || direct_cost_threshold_<0. || direct_cost_threshold_>253.)
+        !std::isfinite(direct_cost_threshold_) || direct_cost_threshold_<0. || direct_cost_threshold_>253. ||
+        !std::isfinite(turn_clearance_cells_) || turn_clearance_cells_<0. || turn_clearance_cells_>2.)
       throw nav2_core::PlannerException("Invalid forward/pivot planner limits");
+    no_route_ = n->create_publisher<geometry_msgs::msg::PoseStamped>(
+      "/mediassist/navigation/planner_no_route", 10);
   }
-  void cleanup() override { map_.reset(); }
-  void activate() override {}
-  void deactivate() override {}
+  void cleanup() override { no_route_.reset(); map_.reset(); }
+  void activate() override { no_route_->on_activate(); }
+  void deactivate() override { no_route_->on_deactivate(); }
 
   nav_msgs::msg::Path createPlan(const geometry_msgs::msg::PoseStamped & start,
                                const geometry_msgs::msg::PoseStamped & goal) override {
@@ -60,11 +65,18 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
     if (!grid.inBounds(target.x,target.y)) throw nav2_core::PlannerException("FORWARD_PIVOT_GOAL_OUTSIDE_MAP");
     if (!respect_goal_heading_ && std::hypot(target.x-origin.x,target.y-origin.y)<=goal_tolerance_)
       return makePath(start,{origin,origin},r,begun,0,0);
-    std::vector<SE2Pose> direct;
-    if (lowCostLine(grid,origin,target) && connect(grid,origin,target,direct,respect_goal_heading_)) {
+    std::vector<SE2Pose> direct, tight_direct;
+    const bool direct_line=lowCostLine(grid,origin,target);
+    if (direct_line &&
+        connect(grid,origin,target,direct,respect_goal_heading_,turnReserve(grid))) {
       direct.insert(direct.begin(),origin);
       return makePath(start,direct,r,begun,0,0);
     }
+    // A high inflation cost sends a clear shortcut through search for a lower
+    // cost route. Retain the checked shortcut in case the doorway has no
+    // better route or the bounded search runs out of time.
+    if (connect(grid,origin,target,tight_direct,respect_goal_heading_))
+      tight_direct.insert(tight_direct.begin(),origin);
     const auto width=grid.width,height=grid.height;
     const int sx=static_cast<int>((origin.x-grid.origin_x)/r),sy=static_cast<int>((origin.y-grid.origin_y)/r);
     const size_t count=static_cast<size_t>(width)*height*16;
@@ -83,7 +95,7 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
     for (int a=0;a<16;++a) {
       const int id=index(sx,sy,a);const auto p=pose(id);const double turn=wrap_angle(p.yaw-origin.yaw);
       if (!valid(id) || !grid.sweepClear(origin,p,turn)) continue;
-      records[id].score=rotation_cost_*std::abs(turn)+(std::abs(turn)>1e-5?pivot_penalty_:0.);
+      records[id].score=rotation_cost_*std::abs(turn)+turnPenalty(grid,origin,p,turn);
       records[id].action=turn>1e-5?1:turn< -1e-5?-1:0;++seeded;
       open.push({records[id].score+heuristic(p),records[id].score,id});
     }
@@ -91,9 +103,14 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
     while (!open.empty()) {
       auto item=open.top();open.pop();auto & current=records[item.id];
       if (current.closed || item.score!=current.score) continue;
-      if ((expanded++%128)==0 && (!rclcpp::ok() || std::chrono::duration<double>(std::chrono::steady_clock::now()-begun).count()>max_time_))
-        throw nav2_core::PlannerException("FORWARD_PIVOT_SEARCH_TIMEOUT");
-      if (expanded>max_iterations_) throw nav2_core::PlannerException("FORWARD_PIVOT_ITERATION_LIMIT");
+      const bool check_deadline=(expanded++%128)==0;
+      if (check_deadline && !rclcpp::ok()) throw nav2_core::PlannerException("FORWARD_PIVOT_INTERRUPTED");
+      if ((check_deadline &&
+          std::chrono::duration<double>(std::chrono::steady_clock::now()-begun).count()>max_time_) ||
+          expanded>max_iterations_) {
+        if (!tight_direct.empty()) return makePath(start,tight_direct,r,begun,expanded,pivots(tight_direct));
+        throw nav2_core::PlannerException("FORWARD_PIVOT_SEARCH_LIMIT");
+      }
       current.closed=true;const auto p=pose(item.id);
       // A visible exact destination does not require a final one-cell shuffle.
       const double remaining=heuristic(p);
@@ -114,7 +131,8 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
         if (!grid.sweepClear(p,q,turn)) continue;
         const double distance=std::hypot(q.x-p.x,q.y-p.y);
         const double penalty=1.+cost_penalty_*grid.cost(q.x,q.y)/252.;
-        const double new_pivot=action && current.action!=action?pivot_penalty_:0.;
+        const double new_pivot=(action && current.action!=action?pivot_penalty_:0.)
+          + (action?turnPenalty(grid,p,q,turn)-pivot_penalty_:0.);
         const float score=current.score+(distance+rotation_cost_*std::abs(turn))*penalty+new_pivot;
         if (score>=records[next].score) continue;
         records[next].score=score;records[next].parent=item.id;records[next].action=action;
@@ -122,8 +140,10 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
       }
     }
     if (found<0) {
+      if (!tight_direct.empty()) return makePath(start,tight_direct,r,begun,expanded,pivots(tight_direct));
       RCLCPP_WARN(node->get_logger(),"FORWARD_PIVOT_NO_ROUTE seeded=%d expanded=%d start=(%.3f,%.3f,%.3f) goal=(%.3f,%.3f)",
         seeded,expanded,origin.x,origin.y,origin.yaw,target.x,target.y);
+      no_route_->publish(goal);
       throw nav2_core::PlannerException("FORWARD_PIVOT_NO_COLLISION_FREE_ROUTE");
     }
     std::vector<SE2Pose> route;for (int id=found;id>=0;id=records[id].parent) route.push_back(pose(id));
@@ -134,17 +154,30 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
       std::chrono::duration<double>(max_time_)),std::chrono::steady_clock::now()+std::chrono::milliseconds(120));
     route=shortcuts(grid,route,std::min(deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(80)));
     route=roundCorners(grid,route,deadline);
+    if (!tight_direct.empty() &&
+        effort(grid,tight_direct,0,tight_direct.size()-1)<effort(grid,route,0,route.size()-1))
+      return makePath(start,tight_direct,r,begun,expanded,old_pivots);
     return makePath(start,route,r,begun,expanded,old_pivots);
   }
  private:
   static double heading(int bin) {return std::atan2(directions_[bin][1],directions_[bin][0]);}
+  double turnReserve(const FootprintSweep & grid) const {return turn_clearance_cells_*grid.resolution;}
+  double turnPenalty(const FootprintSweep & grid,const SE2Pose & from,const SE2Pose & to,double turn) const {
+    if (std::abs(turn)<=1e-5) return 0.;
+    const double reserve=turnReserve(grid);
+    return pivot_penalty_+(reserve>0. && !grid.sweepClear(from,to,turn,reserve)
+      ?grid.resolution+rotation_cost_*std::abs(turn):0.);
+  }
   bool connect(const FootprintSweep & grid,const SE2Pose & from,const SE2Pose & goal,
-               std::vector<SE2Pose> & output,bool match_heading) const {
+               std::vector<SE2Pose> & output,bool match_heading,double reserve=0.) const {
     const double distance=std::hypot(goal.x-from.x,goal.y-from.y);
     const double bearing=distance>1e-6?std::atan2(goal.y-from.y,goal.x-from.x):from.yaw;
     const SE2Pose aligned{from.x,from.y,bearing},arrived{goal.x,goal.y,bearing};
-    if (!grid.sweepClear(from,aligned,wrap_angle(bearing-from.yaw)) || !grid.sweepClear(aligned,arrived,0.)) return false;
-    if (match_heading && !grid.sweepClear(arrived,goal,wrap_angle(goal.yaw-bearing))) return false;
+    const double turn=wrap_angle(bearing-from.yaw);
+    if (!grid.sweepClear(from,aligned,turn,std::abs(turn)>1e-5?reserve:0.) ||
+        !grid.sweepClear(aligned,arrived,0.)) return false;
+    const double arrival_turn=wrap_angle(goal.yaw-bearing);
+    if (match_heading && !grid.sweepClear(arrived,goal,arrival_turn,std::abs(arrival_turn)>1e-5?reserve:0.)) return false;
     output={aligned,arrived};if (match_heading)output.push_back(goal);return true;
   }
   static int pivots(const std::vector<SE2Pose> & route) {
@@ -206,7 +239,8 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
       for (size_t j=vertices.size()-1;j>i+1;--j) {
         if (++checks>96 || std::chrono::steady_clock::now()>=deadline)break;
         std::vector<SE2Pose> candidate;
-        if (!connect(grid,vertices[i],vertices[j],candidate,j+1<vertices.size() || respect_goal_heading_))continue;
+        if (!connect(grid,vertices[i],vertices[j],candidate,
+            j+1<vertices.size() || respect_goal_heading_,turnReserve(grid)))continue;
         candidate.insert(candidate.begin(),vertices[i]);
         if (effort(grid,candidate,0,candidate.size()-1)+1e-6>=effort(grid,vertices,i,j))continue;
         selected=j;chosen=std::move(candidate);break;
@@ -253,7 +287,7 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
                 if (j%8==0 && std::chrono::steady_clock::now()>=deadline) {clear=false;break;}
                 const double t=static_cast<double>(j)/steps;
                 const SE2Pose p{cx+radius*std::cos(phase+turn*t),cy+radius*std::sin(phase+turn*t),entry+turn*t};
-                if (!grid.sweepClear(arc.back(),p,turn/steps)) {clear=false;break;}
+                if (!grid.sweepClear(arc.back(),p,turn/steps,turnReserve(grid))) {clear=false;break;}
                 arc.push_back(p);
               }
               if (!clear || !grid.sweepClear(result.empty()?previous:result.back(),before,0.) ||
@@ -296,8 +330,10 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
     {{1,0}},{{2,1}},{{1,1}},{{1,2}},{{0,1}},{{-1,2}},{{-1,1}},{{-2,1}},
     {{-1,0}},{{-2,-1}},{{-1,-1}},{{-1,-2}},{{0,-1}},{{1,-2}},{{1,-1}},{{2,-1}} }};
   rclcpp_lifecycle::LifecycleNode::WeakPtr node_;
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseStamped>::SharedPtr no_route_;
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> map_;
-  std::string name_;double max_time_=2.,rotation_cost_=.10,cost_penalty_=.8,pivot_penalty_=.08,goal_tolerance_=.025,direct_cost_threshold_=200.;
+  std::string name_;double max_time_=2.,rotation_cost_=.10,cost_penalty_=1.6,pivot_penalty_=.08,goal_tolerance_=.025,direct_cost_threshold_=160.;
+  double turn_clearance_cells_=1.;
   int max_iterations_=200000;bool respect_goal_heading_=false;
 };
 }  // namespace mar_navigation

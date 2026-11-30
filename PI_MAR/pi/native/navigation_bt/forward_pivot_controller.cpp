@@ -1,9 +1,13 @@
 // Follow collision-checked forward sections without looking past their pivots.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <limits>
+#include <locale>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -13,6 +17,8 @@
 #include "nav2_regulated_pure_pursuit_controller/regulated_pure_pursuit_controller.hpp"
 #include "nav2_util/node_utils.hpp"
 #include "pluginlib/class_list_macros.hpp"
+#include "rclcpp_lifecycle/lifecycle_publisher.hpp"
+#include "std_msgs/msg/string.hpp"
 #include "tf2/utils.h"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include "footprint_sweep.hpp"
@@ -73,6 +79,7 @@ public:
     RPP::configure(parent, name, tf, costmap_ros);
     auto node = parent.lock();
     if (!node) {throw nav2_core::PlannerException("ForwardPivot: node unavailable");}
+    blockage_pub_=node->create_publisher<std_msgs::msg::String>("/mediassist/navigation/blockage",1);
     const auto parameter = [&](const std::string & key, double value) {
         nav2_util::declare_parameter_if_not_declared(
           node, name + "." + key, rclcpp::ParameterValue(value));
@@ -100,6 +107,24 @@ public:
     {
       throw nav2_core::PlannerException("ForwardPivot: invalid corner parameters");
     }
+  }
+
+  void activate() override
+  {
+    RPP::activate();
+    blockage_pub_->on_activate();
+  }
+
+  void deactivate() override
+  {
+    blockage_pub_->on_deactivate();
+    RPP::deactivate();
+  }
+
+  void cleanup() override
+  {
+    blockage_pub_.reset();
+    RPP::cleanup();
   }
 
   void setPlan(const nav_msgs::msg::Path & path) override
@@ -291,8 +316,16 @@ public:
         }
         translation_aligned_ = true;
       }
-      auto command = RPP::computeVelocityCommands(
-        pose, velocity, intermediate ? &corner_goal_checker_ : goal_checker);
+      geometry_msgs::msg::TwistStamped command;
+      try {
+        command = RPP::computeVelocityCommands(
+          pose, velocity, intermediate ? &corner_goal_checker_ : goal_checker);
+      } catch (const nav2_core::PlannerException & failure) {
+        if (std::string(failure.what())=="RegulatedPurePursuitController detected collision ahead!") {
+          reportPursuitBlockage(pose);
+        }
+        throw;
+      }
       command.twist.linear.y = 0.0;
       command.twist.linear.x = std::max(0.0, command.twist.linear.x);
       if (intermediate && command.twist.linear.x > 0.0) {
@@ -312,6 +345,51 @@ public:
   }
 
 private:
+  void reportBlockage(const char * phase,const SE2Pose & pose,const BlockedCell & cell) noexcept
+  {
+    try {
+      const auto now=std::chrono::steady_clock::now();
+      if (!blockage_pub_ || !blockage_pub_->is_activated() ||
+          (phase==last_blockage_phase_ && now-last_blockage_at_<std::chrono::milliseconds(250))) return;
+      if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.yaw)) return;
+      std::ostringstream data;
+      data.imbue(std::locale::classic());
+      data << std::setprecision(7) << "{\"phase\":" << std::quoted(phase)
+           << ",\"frameId\":" << std::quoted(costmap_ros_->getGlobalFrameID())
+           << ",\"xM\":" << pose.x << ",\"yM\":" << pose.y << ",\"yawRad\":" << pose.yaw;
+      if (cell.cost>=0) data << ",\"costCell\":[" << cell.x << ',' << cell.y
+                             << "],\"cellCost\":" << cell.cost;
+      data << '}';
+      std_msgs::msg::String message;
+      message.data=data.str();
+      blockage_pub_->publish(message);
+      last_blockage_at_=now;
+      last_blockage_phase_=phase;
+    } catch (const std::exception &) {
+      // A failed diagnostic must not alter Nav2's stop decision.
+    }
+  }
+
+  void reportPursuitBlockage(const geometry_msgs::msg::PoseStamped & pose) noexcept
+  {
+    try {
+      const auto now=std::chrono::steady_clock::now();
+      if (now-last_blockage_at_<std::chrono::milliseconds(250)) return;
+      geometry_msgs::msg::PoseStamped in_costmap;
+      if (!transformPose(costmap_ros_->getGlobalFrameID(),pose,in_costmap)) return;
+      const SE2Pose current{in_costmap.pose.position.x,in_costmap.pose.position.y,
+        tf2::getYaw(in_costmap.pose.orientation)};
+      BlockedCell cell;
+      bool body_clear;
+      {
+        std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*(costmap_->getMutex()));
+        body_clear=FootprintSweep(*costmap_,costmap_ros_->getRobotFootprint()).poseClear(current,0.,&cell);
+      }
+      reportBlockage(body_clear?"PREDICTED_SWEEP":"CURRENT_LOCAL_FOOTPRINT",current,cell);
+    } catch (const std::exception &) {
+    }
+  }
+
   double yawDelta(std::size_t first, std::size_t last) const
   {
     return angles::shortest_angular_distance(
@@ -362,7 +440,9 @@ private:
     }
     const SE2Pose start{in_costmap.pose.position.x, in_costmap.pose.position.y,
       tf2::getYaw(in_costmap.pose.orientation)};
-    if (!snapshot->sweepClear(start, start, turn)) {
+    BlockedCell cell;
+    if (!snapshot->sweepClear(start, start, turn,0.,&cell)) {
+      reportBlockage("PIVOT_SWEEP",start,cell);
       throw nav2_core::PlannerException("ForwardPivot: remaining turn footprint blocked");
     }
     // Check both measured momentum and the outgoing command. In particular,
@@ -371,8 +451,9 @@ private:
       const double braking_turn = speed * std::abs(speed) /
         (2.0 * std::max(0.01, max_angular_accel_));
       if ((braking_turn * turn < 0.0 || std::abs(braking_turn) > std::abs(turn)) &&
-        !snapshot->sweepClear(start, start, braking_turn))
+        !snapshot->sweepClear(start, start, braking_turn,0.,&cell))
       {
+        reportBlockage("PIVOT_BRAKING_SWEEP",start,cell);
         throw nav2_core::PlannerException("ForwardPivot: braking turn footprint blocked");
       }
     }
@@ -413,6 +494,9 @@ private:
   double pivot_settle_heading_tolerance_{0.1};
   double pivot_reanchor_tolerance_{0.06};
   CornerGoalChecker corner_goal_checker_;
+  rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::String>::SharedPtr blockage_pub_;
+  std::chrono::steady_clock::time_point last_blockage_at_{};
+  std::string last_blockage_phase_;
 };
 }  // namespace mar_navigation
 

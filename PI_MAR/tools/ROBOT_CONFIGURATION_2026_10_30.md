@@ -109,7 +109,7 @@ Chỉnh zone khi robot rảnh; rule mới áp dụng sau đồng bộ. MOVE đan
 | Waypoint endpoint | WAYPOINT | Điểm đến dẫn đường/giao đồ hoặc điểm trung gian theo workflow. |
 | Manual Charger endpoint | CHARGER | Robot đi tới vị trí sạc; người vận hành cắm sạc. Đến endpoint không đồng nghĩa đang sạc hoặc pin đầy. |
 
-API: GET/POST `/api/v1/endpoints`, PUT `/api/v1/endpoints/{endpointId}`. Các loại STAGING/NO_STOP cũ được giữ để tương thích dữ liệu, không thêm vào lựa chọn chính mới.
+API: GET/POST `/api/v1/endpoints`, PUT `/api/v1/endpoints/{endpointId}`. Endpoint chỉ dùng ba loại trong bảng. Migration V73 chuyển loại điểm chờ cũ về WAYPOINT, giữ nguyên ID, tọa độ và liên kết; điểm chờ theo nghiệp vụ dùng WAYPOINT kết hợp step WAIT trong workflow.
 
 Endpoint lưu xM, yM, yawRad và mapId; zoneId là liên kết danh mục. Việc thực thi zone căn cứ toàn bộ polygon đang bật, không chỉ zoneId gắn với endpoint. Có thể MOVE về PARK hoặc CHARGER bằng cùng workflow MOVE. Không tự phát sinh hành vi dock/charging/khóa khoang từ tên loại endpoint.
 

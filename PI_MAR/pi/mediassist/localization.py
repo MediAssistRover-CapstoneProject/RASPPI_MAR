@@ -149,6 +149,13 @@ class QualityGate:
                 'SCAN_AGE_SEC_STALE' in reasons or 'SCAN_TF_UNAVAILABLE' in reasons)
             scan_supports_pose = (metrics.get('scan_match',0)>=c['min_scan_match']
                                   and metrics.get('valid_beams',0)>=c['min_valid_beams'])
+            if (sample.get('footprint_kind')=='unknown' and sample.get('tf_fresh') is True
+                    and sample.get('amcl_tf_ready') is True and
+                    metrics.get('scan_match',0)>=max(.75,c['min_scan_match'])
+                    and scan_supports_pose):
+                # Preserve the established hypothesis for re-verification only.
+                # An unknown edge still withholds READY until the whole body fits.
+                transient.add('LOCALIZATION_FOOTPRINT_NOT_CLEAR')
             # A moderate turn covariance spike still withholds READY. Preserve
             # the prior hypothesis only when fresh, aligned geometry supports
             # it, so sparse AMCL publication cannot restart bootstrap forever.

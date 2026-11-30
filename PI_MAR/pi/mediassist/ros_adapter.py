@@ -13,6 +13,14 @@ from .cargo_recovery import CargoRecovery
 # The controller still targets 6--8 cm and pre-turn arrival requires <=10 cm.
 # One 2.5 cm map cell of post-turn correction must not negate a completed Spin.
 POST_ALIGNMENT_POSITION_TOLERANCE_M=.125
+PLANNER_NO_ROUTE_TOPIC = '/mediassist/navigation/planner_no_route'
+
+
+def planner_goal_key(goal):
+    stamp = goal.header.stamp
+    pose = goal.pose
+    return (goal.header.frame_id, stamp.sec, stamp.nanosec, pose.position.x, pose.position.y,
+            pose.orientation.z, pose.orientation.w)
 
 
 class RosAdapter(CargoRecovery):
@@ -24,9 +32,10 @@ class RosAdapter(CargoRecovery):
         from rclpy.action import ActionClient
         from rclpy.qos import qos_profile_sensor_data
         from nav2_msgs.action import NavigateToPose, ComputePathToPose, Spin
+        from nav2_msgs.msg import Costmap
         from nav_msgs.msg import Odometry, Path
         from sensor_msgs.msg import Range, LaserScan
-        from geometry_msgs.msg import Twist
+        from geometry_msgs.msg import PoseStamped, Twist
         from std_msgs.msg import UInt16, String
         from ros_robot_controller_msgs.msg import SetPWMServoState
         from rcl_interfaces.srv import GetParameters
@@ -56,10 +65,19 @@ class RosAdapter(CargoRecovery):
         self.nav2_manager_active=self.node.create_client(Trigger,'/lifecycle_manager_navigation/is_active')
         self.nav2_manager_request=Trigger.Request
         self.plan_goal, self.motion_uncertain, self.event_sink = None, False, None
+        self.motion_uncertainty_reasons = set()
+        self.pending_motion_goals = set()
         self.map_client = self.node.create_client(GetParameters, "/map_server/get_parameters")
         self.pwm = self.node.create_publisher(SetPWMServoState, config["ros"]["pwm"], 10)
         self.lease = self.node.create_publisher(String, config["ros"]["lease"], 10)
         self.lock = threading.Lock()
+        self.planner_notice = None
+        self.planner_request = None
+        self.node.create_subscription(PoseStamped, PLANNER_NO_ROUTE_TOPIC, self._planner_no_route, 10)
+        self.local_alignment_costmap = None
+        geometry=getattr(self,'worker',{}).get('navigation_runtime',{}).get('geometry',{})
+        if geometry.get('profile')=='cargo':
+            self.node.create_subscription(Costmap, '/local_costmap/costmap_raw', self._cache_local_alignment_costmap, 1)
         self.samples, self.goal, self.lease_speed, self.goal_feedback = {}, None, None, None
         from .battery import BatteryEstimator
         self.battery = BatteryEstimator(config.get('battery'))
@@ -71,6 +89,9 @@ class RosAdapter(CargoRecovery):
             with self.lock:
                 self.latest_navigation_path=(message,time.monotonic())
         self.node.create_subscription(Path,'/plan',navigation_path,1)
+        if self.native_turn_checked:
+            self.node.create_subscription(String,'/mediassist/navigation/blockage',
+                                          self._controller_blockage_sample,1)
         self.nav_velocity_sample=None
         self.odom_twist_sample=None
         self.navigation_velocity_output=self.node.create_publisher(Twist,config['ros']['raw_cmd_vel'],1)
@@ -98,7 +119,7 @@ class RosAdapter(CargoRecovery):
             pass
         except Exception:
             import logging
-            self.motion_uncertain = True
+            self.mark_motion_uncertain('ROS_EXECUTOR_LOST')
             logging.exception("ROS executor stopped unexpectedly")
 
     def _sample(self, key, value):
@@ -265,6 +286,24 @@ class RosAdapter(CargoRecovery):
         from .mapping_control import HolonomicRamp
         self.navigation_resume_ramp=HolonomicRamp()
 
+    def begin_fall_motion_hold(self, observation_id):
+        released = asyncio.Event()
+        self.fall_motion_hold = (observation_id, released)
+        try:
+            self.hold_navigation_velocity()
+        except Exception:
+            self.end_fall_motion_hold(observation_id)
+            raise
+
+    def end_fall_motion_hold(self, observation_id):
+        hold = getattr(self, 'fall_motion_hold', None)
+        if hold is not None and hold[0] == observation_id:
+            self.fall_motion_hold = None
+            hold[1].set()
+
+    def _cache_local_alignment_costmap(self, msg):
+        self.local_alignment_costmap = msg
+
     def _localization_status(self,msg):
         try:
             if len(msg.data)>16384:return
@@ -272,8 +311,53 @@ class RosAdapter(CargoRecovery):
             if isinstance(status,dict):self._sample('localization_status',status)
         except (ValueError,TypeError):pass
 
+    def _controller_blockage_sample(self,msg):
+        if len(msg.data)>1024:return
+        try:
+            value=json.loads(msg.data)
+            if (not isinstance(value,dict) or value.get('phase') not in
+                    ('PREDICTED_SWEEP','CURRENT_LOCAL_FOOTPRINT','PIVOT_SWEEP','PIVOT_BRAKING_SWEEP')):
+                return
+            frame=value.get('frameId')
+            if not isinstance(frame,str) or not frame or len(frame)>80:return
+            pose={name:value.get(name) for name in ('xM','yM','yawRad')}
+            if any(type(v) not in (int,float) or not math.isfinite(v) for v in pose.values()):return
+            report={'phase':value['phase'],'frameId':frame,'controllerPose':pose}
+            cell=value.get('costCell');cost=value.get('cellCost')
+            if (isinstance(cell,list) and len(cell)==2 and all(type(v) is int and 0<=v<100000 for v in cell)
+                    and type(cost) is int and 254<=cost<=255):
+                report.update(costCell=cell,cellCost=cost)
+            self._sample('controller_blockage',report)
+        except (ValueError,TypeError,OverflowError):
+            return
+
+    def navigation_stop_diagnostic(self,state,started=None):
+        now=time.monotonic()
+        with self.lock:
+            quality=self.samples.get('localization_status')
+            blockage=self.samples.get('controller_blockage')
+        report={'rawMapTfFresh':getattr(self,'raw_map_tf_fresh',None),
+                'mapPoseFresh':state.get('map_pose',{}).get('fresh') is True}
+        scan_age=state.get('scan',{}).get('age_sec')
+        if type(scan_age) in (float,int) and math.isfinite(scan_age):
+            report['scanAgeSec']=round(scan_age,3)
+        if quality and 0<=now-quality[1]<=1.25:
+            status=quality[0]
+            report['localizationReason']=str(status.get('reason','UNKNOWN'))[:80]
+            metrics=status.get('metrics',{})
+            kind=metrics.get('footprint_kind') if isinstance(metrics,dict) else None
+            if kind in ('occupied','unknown','boundary','clear'):
+                report['mapFootprintKind']=kind
+                cell=metrics.get('footprint_cell')
+                if isinstance(cell,list) and len(cell)==2 and all(type(v) is int for v in cell):
+                    report['mapFootprintCell']=cell
+        if started is not None and blockage and started<=blockage[1]<=now and now-blockage[1]<=1.5:
+            report.update(blockage[0])
+        return report
+
     def telemetry(self):
         with self.lock: snapshot = dict(self.samples)
+        snapshot.pop('controller_blockage',None)
         now = time.monotonic()
         data = {key: {"value": v if not isinstance(v, float) or math.isfinite(v) else None,
                       "age_sec": max(0, now - at)} for key, (v, at) in snapshot.items()}
@@ -293,6 +377,7 @@ class RosAdapter(CargoRecovery):
                                 "age_sec": max(0.0, age), "fresh": 0 <= age <= 1.0}
         except Exception:
             data["map_pose"] = {"value": None, "age_sec": None, "fresh": False}
+        self.raw_map_tf_fresh=data["map_pose"]["fresh"]
         if getattr(self,'localization_required',False):
             from .localization import tracking_pose
             data['map_pose']=tracking_pose(localization['value'] if localization else {},
@@ -335,8 +420,39 @@ class RosAdapter(CargoRecovery):
             if enabled:
                 raise StepError("ROS_CONTEXT_UNAVAILABLE")
             return False
-        self.lease.publish(String(data=json.dumps({"enabled": enabled, "max_speed_mps": speed})))
+        enabled = enabled and getattr(self, 'fall_motion_hold', None) is None
+        self.lease.publish(String(data=json.dumps({"enabled": enabled, "max_speed_mps": speed if enabled else 0.0})))
         return True
+
+    def mark_motion_uncertain(self, reason):
+        with self.lock:
+            self.motion_uncertain = True
+            self.motion_uncertainty_reasons.add(reason)
+
+    def _defer_motion_cancel(self, future):
+        # Acceptance can arrive after the coroutine was cancelled. Keep its
+        # identity until stop observes rejection or a terminal physical action.
+        self.mark_motion_uncertain('MOTION_ACCEPTANCE_PENDING')
+        with self.lock:self.pending_motion_goals.add(future)
+        future.add_done_callback(self._late_cancel)
+
+    async def _stop_motion_goal(self, handle):
+        if handle is None or not handle.accepted:return
+        result = handle.get_result_async()
+        if not result.done():await self.future(handle.cancel_goal_async(), timeout=2)
+        terminal = await self.future(result, timeout=3)
+        if terminal.status not in (4, 5, 6):raise StepError('ACTION_NOT_TERMINAL')
+
+    def _confirm_motion_stopped(self):
+        # Only the worker's fresh stationary-odometry check may clear a
+        # transient stop fault. Executor/mapping faults require reconciliation.
+        with self.lock:
+            if self.pending_motion_goals or self.goal is not None:return False
+            reasons=self.motion_uncertainty_reasons
+            if self.motion_uncertain and not reasons:return False
+            reasons.difference_update(('ACTION_STOP_PENDING','ODOMETRY_STOP_PENDING','MOTION_ACCEPTANCE_PENDING'))
+            self.motion_uncertain=bool(reasons)
+            return not self.motion_uncertain
 
     async def stop(self):
         self.lease_speed = None
@@ -344,24 +460,36 @@ class RosAdapter(CargoRecovery):
             from geometry_msgs.msg import Twist
             self.navigation_velocity_output.publish(Twist());self.clear_navigation_velocity()
         if not self.lease_message(False):
-            self.motion_uncertain = True
+            self.mark_motion_uncertain('ROS_CONTEXT_UNAVAILABLE')
             return False
+        # ComputePathToPose cannot actuate wheels. Cancel it without treating
+        # delayed planner cleanup as an unresolved NavigateToPose/Spin action.
+        plan=self.plan_goal;self.plan_goal=None
+        if plan is not None and plan.accepted:
+            try:
+                if not plan.get_result_async().done():plan.cancel_goal_async()
+            except Exception as exc:
+                self.node.get_logger().warning('PLANNER_CANCEL_PENDING code='+str(getattr(exc,'code',type(exc).__name__)))
         confirmed = True
-        for attr in ("goal", "plan_goal"):
-            handle = getattr(self, attr)
-            if handle is None or not handle.accepted:
-                setattr(self, attr, None)
+        handle=self.goal
+        try:
+            await self._stop_motion_goal(handle)
+            self.goal=None
+        except Exception as exc:
+            self.node.get_logger().warning('STOP_CONFIRMATION_PENDING action=goal code='+str(getattr(exc,'code',type(exc).__name__)))
+            confirmed=False
+        with self.lock:pending=tuple(self.pending_motion_goals)
+        for future in pending:
+            if not future.done():
+                confirmed=False
                 continue
             try:
-                result = handle.get_result_async()
-                if not result.done(): await self.future(handle.cancel_goal_async(), timeout=2)
-                terminal = await self.future(result, timeout=3)
-                if terminal.status not in (4, 5, 6): raise StepError("ACTION_NOT_TERMINAL")
-                setattr(self, attr, None)
+                await self._stop_motion_goal(future.result())
+                with self.lock:self.pending_motion_goals.discard(future)
             except Exception as exc:
-                self.node.get_logger().warning('STOP_CONFIRMATION_PENDING action='+attr+' code='+str(getattr(exc,'code',type(exc).__name__)))
-                confirmed = False
-        if not confirmed: self.motion_uncertain = True
+                self.node.get_logger().warning('STOP_CONFIRMATION_PENDING action=late_motion code='+str(getattr(exc,'code',type(exc).__name__)))
+                confirmed=False
+        if not confirmed:self.mark_motion_uncertain('ACTION_STOP_PENDING')
         return confirmed
 
     def _late_cancel(self, future):
@@ -370,8 +498,41 @@ class RosAdapter(CargoRecovery):
             if handle.accepted: handle.cancel_goal_async()
         except Exception:
             pass
-        # The acceptance/cancel exchange was not observed completely. Require reconciliation.
-        self.motion_uncertain = True
+        # _defer_motion_cancel retains the future; a later stop must observe
+        # its terminal result and stationary odometry before clearing the fault.
+
+    def _late_plan_cancel(self, future):
+        try:
+            handle=future.result()
+            if handle.accepted:handle.cancel_goal_async()
+        except Exception as exc:
+            self.node.get_logger().warning('PLANNER_CANCEL_PENDING code='+str(getattr(exc,'code',type(exc).__name__)))
+
+    def _planner_no_route(self, message):
+        key = planner_goal_key(message)
+        with self.lock:
+            if self.planner_request == key:
+                self.planner_notice = key
+
+    def _send_plan(self, goal, track_route_failure):
+        if hasattr(self, 'planner_request'):
+            with self.lock:
+                self.planner_request = planner_goal_key(goal.goal) if track_route_failure else None
+                self.planner_notice = None
+        return self.planner.send_goal_async(goal)
+
+    async def _confirmed_planner_no_route(self):
+        if getattr(self, 'planner_request', None) is None:
+            return False
+        # The action result and the diagnostic travel on different ROS topics.
+        deadline = time.monotonic() + .15
+        while True:
+            with self.lock:
+                if self.planner_notice == self.planner_request:
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(.01)
 
     async def _check_map(self, map_id):
         from rcl_interfaces.srv import GetParameters
@@ -605,8 +766,8 @@ class RosAdapter(CargoRecovery):
                 raise
         budget=getattr(self,'path_search_budget',None)
         if budget is not None:
+            budget.begin_plan(endpoint_id)
             budget.infrastructure_pending=True
-            if not probe:budget.no_path=False
         await self._wait_navigation_server(self.planner,'PLANNER_UNAVAILABLE')
         await self._prerequisites(p)
         self.approach_headings={}
@@ -625,7 +786,7 @@ class RosAdapter(CargoRecovery):
         goal.use_start, goal.planner_id = False, self.cfg["navigation"]["planner_id"]
         saved_yaw=self.cfg['endpoints'][endpoint_id]['yaw_rad']
         approach_yaw=self.approach_headings.get(endpoint_id,saved_yaw)
-        alternative_heading=(getattr(self,'worker',{}).get('navigation_runtime',{}).get('full_footprint_search')
+        alternative_heading=(runtime.get('full_footprint_search') and runtime.get('planner_respects_goal_heading',True)
                              and abs(math.atan2(math.sin(saved_yaw-approach_yaw),math.cos(saved_yaw-approach_yaw)))>.1)
         attempts=1 if probe else 2
         if alternative_heading:attempts+=1
@@ -635,7 +796,8 @@ class RosAdapter(CargoRecovery):
             goal.start.pose.position.x=float(start_override['x_m']);goal.start.pose.position.y=float(start_override['y_m'])
             goal.start.pose.orientation.z=math.sin(start_override['yaw_rad']/2);goal.start.pose.orientation.w=math.cos(start_override['yaw_rad']/2)
             goal.use_start=True
-        sent = self.planner.send_goal_async(goal)
+        track_route_failure = budget is not None and not probe and start_override is None
+        sent = self._send_plan(goal, track_route_failure)
         received = False
         try:
             for attempt in range(attempts):
@@ -657,21 +819,34 @@ class RosAdapter(CargoRecovery):
                              'START_OUTSIDE_MAP','GOAL_OUTSIDE_MAP'):
                     constant=getattr(result.result,name,None)
                     if constant is not None and planner_error==constant:
-                        raise StepError('PLANNER_'+name)
+                        code='LOCALIZATION_LOST' if name=='TF_ERROR' and getattr(self,'localization_required',False) else 'PLANNER_'+name
+                        raise StepError(code,details={'code':code,'causeCode':'PLANNER_'+name})
                 unavailable=result.status == 6 or (result.status == 4 and not result.result.path.poses)
                 if not unavailable:break
+                if getattr(self,'localization_required',False):
+                    state=self.telemetry()
+                    if (not self._navigation_context(allow_localization_pause=True,state=state)
+                            or state.get('map_pose',{}).get('fresh') is not True):
+                        raise StepError('LOCALIZATION_LOST')
                 budget=getattr(self,'path_search_budget',None)
+                confirmed_no_route = (
+                    result.status == 6 and track_route_failure and await self._confirmed_planner_no_route()
+                )
                 if budget is not None and not probe:
+                    budget.unavailable_result=True
                     code=getattr(result.result,'error_code',None)
                     path_errors={getattr(result.result,name,None) for name in
                                  ('NO_VALID_PATH','START_OCCUPIED','GOAL_OCCUPIED')}
                     path_errors.discard(None)
-                    if (result.status==4 and not result.result.path.poses) or code in path_errors:
+                    if confirmed_no_route or (result.status==4 and not result.result.path.poses) or code in path_errors:
                         budget.no_path=True
                 self.node.get_logger().warning('PLAN_UNAVAILABLE endpoint='+endpoint_id+
                     ' status='+str(result.status)+' attempt='+str(attempt+1)+
                     ' error_code='+str(getattr(result.result,'error_code','not_provided'))+
-                    ' elapsed_ms='+str(round((time.monotonic()-plan_started)*1000)))
+                    ' elapsed_ms='+str(round((time.monotonic()-plan_started)*1000))+
+                    ' confirmed_no_route='+str(confirmed_no_route))
+                if confirmed_no_route:
+                    raise StepError('PATH_UNAVAILABLE')
                 if alternative_heading:
                     # A wall beside the endpoint may require a different final
                     # approach. Prefer the direct bearing, but retain the known
@@ -680,7 +855,7 @@ class RosAdapter(CargoRecovery):
                     self.approach_headings[endpoint_id]=saved_yaw
                     goal.goal=self._pose(endpoint_id)
                     if not probe:self.node.get_logger().warning('PATH_REPLAN_ALTERNATE_APPROACH')
-                    sent=self.planner.send_goal_async(goal);received=False
+                    sent=self._send_plan(goal, track_route_failure);received=False
                     if budget is not None:budget.infrastructure_pending=True
                     continue
                 # Wait for a new costmap update once. Never clear obstacles or
@@ -689,7 +864,8 @@ class RosAdapter(CargoRecovery):
                 self.node.get_logger().warning('PATH_REPLAN_WAITING_FOR_COSTMAP_UPDATE')
                 await asyncio.sleep(1.)
                 await self._prerequisites(p)
-                sent=self.planner.send_goal_async(goal);received=False
+                goal.goal=self._pose(endpoint_id)
+                sent=self._send_plan(goal, track_route_failure);received=False
                 if budget is not None:budget.infrastructure_pending=True
             if result.status != 4: raise StepError("PLAN_CANCELLED")
             path=result.result.path
@@ -730,14 +906,21 @@ class RosAdapter(CargoRecovery):
                       'jobId':meta['job_id'],'jobStepId':meta['job_step_id'],
                       'endpointId':endpoint_id,'points':points}
                 self.navigation_plan_receipt={k:v for k,v in body.items() if k!='points'}
+                self.navigation_obstacle_route=(endpoint_id,[(x,y) for x,y,_ in raw_points])
                 self._report_plan(body)
                 import logging
                 logging.info('NAV_PLAN_TIMING endpoint=%s compute_ms=%d reporting=ASYNC',endpoint_id,
                              round((time.monotonic()-plan_started)*1000))
             budget=getattr(self,'path_search_budget',None)
-            if budget is not None and not probe:budget.no_path=False
+            if budget is not None and not probe:
+                budget.no_path=False
+                budget.unavailable_result=False
         finally:
-            if not received: sent.add_done_callback(self._late_cancel)
+            if hasattr(self, 'planner_request'):
+                with self.lock:
+                    self.planner_request = None
+                    self.planner_notice = None
+            if not received:sent.add_done_callback(self._late_plan_cancel)
             if not await self.stop(): raise StepError("GOAL_STOP_UNCONFIRMED")
 
     async def _wait_stationary(self):
@@ -755,14 +938,16 @@ class RosAdapter(CargoRecovery):
         """Observe a stable live pose while stopped, without resetting AMCL."""
         # Keep wheels stopped while the already-established localization recovers.
         # A three-second arrival deadline could expire during re-verification.
-        target=self.cfg['endpoints'][endpoint_id];deadline=time.monotonic()+10.
+        target=self.cfg['endpoints'][endpoint_id];deadline=self._localization_wait_deadline(time.monotonic()+10.)
         anchor=None;since=None
+        pose_ready=False
         while time.monotonic()<deadline:
             self.lease_message(False)
             state=self.telemetry()
             ready=self._navigation_context(allow_localization_pause=True,state=state)
             sample=state.get('map_pose',{})
-            if ready and sample.get('fresh'):
+            pose_ready=ready and sample.get('fresh') is True
+            if pose_ready:
                 p=sample['value']
                 position_only=getattr(self,'worker',{}).get('navigation_runtime',{}).get('arrival_mode')=='POSITION_ONLY'
                 if anchor is None or math.hypot(p['x_m']-anchor['x_m'],p['y_m']-anchor['y_m'])>.03 or (not position_only and abs(math.atan2(math.sin(p['yaw_rad']-anchor['yaw_rad']),math.cos(p['yaw_rad']-anchor['yaw_rad'])))>.08):
@@ -780,7 +965,7 @@ class RosAdapter(CargoRecovery):
                     return
             else:anchor=None;since=None
             await asyncio.sleep(.05)
-        raise StepError('ARRIVAL_POSE_NOT_STABLE')
+        raise StepError('ARRIVAL_POSE_NOT_STABLE' if pose_ready else 'LOCALIZATION_LOST_AT_GOAL')
 
     def _verify_endpoint_arrival(self,endpoint_id,heading_completed=False):
         current=self.telemetry().get('map_pose',{})
@@ -803,7 +988,8 @@ class RosAdapter(CargoRecovery):
         if error>position_tolerance or (mode!='POSITION_ONLY' and not heading_completed and yaw>.10):
             self.node.get_logger().warning('FINAL_ARRIVAL_REJECTED '+json.dumps(diagnostic,separators=(',',':')))
             raise StepError('ENDPOINT_FINAL_POSE_NOT_CONFIRMED')
-        self.node.get_logger().info('FINAL_ARRIVAL '+json.dumps(diagnostic,separators=(',',':')))
+        if getattr(self,'node',None) is not None:
+            self.node.get_logger().info('FINAL_ARRIVAL '+json.dumps(diagnostic,separators=(',',':')))
         # The existing wire contract bounds this optional field to .15 rad.
         # Always preserve the real measured yaw in verified_pose, even when the
         # diagnostic error is outside that bounded field.
@@ -823,6 +1009,7 @@ class RosAdapter(CargoRecovery):
     async def _finish_heading(self,p,endpoint_id):
         """Run one collision-checked Spin attempt after reaching the endpoint."""
         from nav2_msgs.action import Spin
+        await self.wait_fall_motion_hold()
         target=self.cfg['endpoints'][endpoint_id]
         current=self.telemetry().get('map_pose',{})
         if not current.get('fresh'):raise StepError('LOCALIZATION_LOST_AT_GOAL')
@@ -831,18 +1018,30 @@ class RosAdapter(CargoRecovery):
             raise StepError('ENDPOINT_POSITION_NOT_CONFIRMED')
         delta=math.atan2(math.sin(target['yaw_rad']-actual['yaw_rad']),math.cos(target['yaw_rad']-actual['yaw_rad']))
         if abs(delta)<=.10:return False
-        selected_sign=getattr(self,'cargo_final_turn_sign',None)
-        if selected_sign is not None and delta*selected_sign<0:
-            delta-=math.copysign(2*math.pi,delta)
+        await self._wait_navigation_server(self.spin,'FINAL_ALIGNMENT_UNAVAILABLE')
+        shortest = delta
+        cargo=getattr(self,'worker',{}).get('navigation_runtime',{}).get('geometry',{}).get('profile')=='cargo'
+        grid=None
+        if cargo:
+            from .cargo_recovery import turn_options
+            candidates=turn_options(actual['yaw_rad'],target['yaw_rad'])
+            preferred=getattr(self,'cargo_final_turn_sign',None)
+            if preferred is not None:
+                candidates=sorted(candidates,key=lambda candidate:candidate*preferred<0)
+            grid=self._local_alignment_grid()
+            for candidate in candidates:
+                if self._cargo_alignment_clear(actual,0.,target['yaw_rad'],0.,candidate,grid):
+                    delta=candidate
+                    break
+            else:
+                raise StepError('FINAL_ALIGNMENT_BLOCKED')
         if getattr(self,'zones',None) is not None:
             from .cargo_recovery import maneuver_points
             try:self.zones.validate_path(maneuver_points(actual,0.,target['yaw_rad'],turn_delta=delta))
             except StepError as exc:
                 if exc.code=='NAVIGATION_PATH_INTERSECTS_KEEPOUT':raise StepError('FINAL_ALIGNMENT_BLOCKED_BY_ZONE') from exc
                 raise
-        await self._wait_navigation_server(self.spin,'FINAL_ALIGNMENT_UNAVAILABLE')
         goal=Spin.Goal();goal.target_yaw=float(delta)
-        cargo=getattr(self,'worker',{}).get('navigation_runtime',{}).get('geometry',{}).get('profile')=='cargo'
         allowance=max(8.,abs(delta)/(.1 if cargo else .2)+4.);goal.time_allowance.sec=math.ceil(allowance)
         self.clear_navigation_velocity()
         sent=self.spin.send_goal_async(goal);received=False;started=time.monotonic()
@@ -850,18 +1049,31 @@ class RosAdapter(CargoRecovery):
         try:
             self.goal=await self.future(sent);received=True
             if not self.goal.accepted:raise StepError('FINAL_ALIGNMENT_REJECTED')
-            self.node.get_logger().info('FINAL_ALIGNMENT_STARTED_ONCE yaw_delta='+str(round(delta,4)))
-            result=self.goal.get_result_async();pause=None;velocity_pause=None
+            self.node.get_logger().info(
+                f'FINAL_ALIGNMENT_STARTED_ONCE endpoint={endpoint_id} yaw_delta={delta:.4f} '
+                f'shortest_yaw_delta={shortest:.4f} current_yaw={actual["yaw_rad"]:.4f} '
+                f'target_yaw={target["yaw_rad"]:.4f} checked_sign={getattr(self,"cargo_final_turn_sign",None)} '
+                f'local_costmap_checked={grid is not None}')
+            result=self.goal.get_result_async();pause=None;velocity_pause=None;localized_since=None
             while not result.done():
+                if getattr(self,'fall_motion_hold',None) is not None:
+                    await self.wait_fall_motion_hold()
+                    if result.done():break
                 if time.monotonic()-started>allowance+2:raise StepError('FINAL_ALIGNMENT_TIMEOUT')
                 self._check_graph();state=self.telemetry()
                 ready=self._navigation_context(allow_localization_pause=True,state=state)
                 pose=state.get('map_pose',{})
                 self.navigation_diagnostic(state,'FINAL_ALIGNING')
-                if not ready or not pose.get('fresh'):
+                now=time.monotonic()
+                if pause is not None and self._localization_recovery_ready(ready,state):
+                    if localized_since is None:localized_since=now
+                else:localized_since=None
+                if (not ready or not pose.get('fresh')
+                        or pause is not None and (localized_since is None
+                            or now-localized_since<self._localization_resume_stability())):
                     self.hold_navigation_velocity()
-                    if pause is None:pause=time.monotonic()
-                    if time.monotonic()-pause>5.:raise StepError('LOCALIZATION_LOST')
+                    if pause is None:pause=self._localization_wait_deadline(now+5.)
+                    if now>=pause:raise StepError('LOCALIZATION_LOST_AT_GOAL')
                     await asyncio.sleep(.05);continue
                 pause=None
                 if 'gate' not in state or state['gate']['age_sec']>.6:raise StepError('SAFETY_GATE_LOST')
@@ -885,14 +1097,16 @@ class RosAdapter(CargoRecovery):
                 self.lease_message(True,p['max_speed_mps'])
                 await asyncio.sleep(.05)
             status=result.result().status;self.goal=None
+            if status==6 and pause is not None:raise StepError('LOCALIZATION_LOST_AT_GOAL')
             if status!=4:raise StepError('FINAL_ALIGNMENT_CANCELLED' if status==5 else 'FINAL_ALIGNMENT_BLOCKED')
         finally:
-            if not received:sent.add_done_callback(self._late_cancel)
+            if not received:self._defer_motion_cancel(sent)
             if not await self.stop():raise StepError('GOAL_STOP_UNCONFIRMED')
         return True
 
     async def _move_one(self, p, endpoint_id):
         from nav2_msgs.action import NavigateToPose
+        await self.wait_fall_motion_hold()
         await self._wait_navigation_server(self.nav,'NAV2_UNAVAILABLE')
         await self._prerequisites(p)
         goal = NavigateToPose.Goal()
@@ -904,6 +1118,7 @@ class RosAdapter(CargoRecovery):
         self.clear_navigation_velocity()
         self.navigation_speed_limit(p['max_speed_mps'])
         path_after=time.monotonic()
+        motion_started=path_after
         path_reported_at=0.
         sent = self.nav.send_goal_async(goal, feedback_callback=lambda m: setattr(self, "goal_feedback", m.feedback))
         received = False
@@ -914,19 +1129,26 @@ class RosAdapter(CargoRecovery):
             self.navigation_guidance_tracking = True
             result_future = self.goal.get_result_async()
             accepted_at=time.monotonic()
-            localization_pause=None;velocity_pause=None;gate_blocked_at=None
+            localization_pause=None;localized_since=None;velocity_pause=None;gate_blocked_at=None
             budget=getattr(self,'path_search_budget',None)
             budget_gate=False
             while not result_future.done():
+                if getattr(self, 'fall_motion_hold', None) is not None:
+                    if budget_gate:budget.leave();budget_gate=False
+                    gate_blocked_at=None;self.navigation_obstacle_wait=None
+                    await self.wait_fall_motion_hold()
+                    if result_future.done():break
                 self._check_graph()
-                if time.monotonic()-path_reported_at>=.5:
+                receipt=getattr(self,'navigation_plan_receipt',None)
+                if receipt and receipt.get('endpointId')==endpoint_id and time.monotonic()-path_reported_at>=.5:
                     with self.lock:
                         sample=self.latest_navigation_path
-                    receipt=getattr(self,'navigation_plan_receipt',None)
-                    if sample and sample[1]>path_after and receipt and receipt.get('endpointId')==endpoint_id:
+                    if sample and sample[1]>path_after:
                         path_after=sample[1]
                         try:
                             self._report_plan(self._plan_body(sample[0],endpoint_id,receipt))
+                            self.navigation_obstacle_route=(endpoint_id,[
+                                (point.pose.position.x,point.pose.position.y) for point in sample[0].poses])
                         except StepError as exc:
                             self.navigation_guidance_path = None
                             self.node.get_logger().warning('NAV_PLAN_DISPLAY_REJECTED '+exc.code)
@@ -935,15 +1157,23 @@ class RosAdapter(CargoRecovery):
                 context_ready=self._navigation_context(allow_localization_pause=True,state=state)
                 self._localization_progress(state,time.monotonic())
                 self.navigation_diagnostic(state,'TRACKING' if context_ready and state['map_pose']['fresh'] else 'HOLD_LOCALIZATION')
-                if getattr(self,'localization_required',False) and (not context_ready or not state['map_pose']['fresh']):
+                now=time.monotonic()
+                if localization_pause is not None and self._localization_recovery_ready(context_ready,state):
+                    if localized_since is None:localized_since=now
+                else:localized_since=None
+                if getattr(self,'localization_required',False) and (
+                        not context_ready or not state['map_pose']['fresh'] or localization_pause is not None
+                        and (localized_since is None or now-localized_since<self._localization_resume_stability())):
                     if budget_gate:
                         budget.leave();budget_gate=False;gate_blocked_at=None
                     self.hold_navigation_velocity()
                     if localization_pause is None:
                         import logging
-                        logging.warning('Navigation held: LOCALIZATION_NOT_READY; waiting at most 5 seconds with wheels stopped')
-                        localization_pause=time.monotonic()
-                    if time.monotonic()-localization_pause>5.:raise StepError('LOCALIZATION_LOST')
+                        logging.warning('NAV_HOLD_LOCALIZATION endpoint=%s reason=%s raw_tf_fresh=%s',
+                                        endpoint_id,state.get('localization',{}).get('reason'),
+                                        getattr(self,'raw_map_tf_fresh',None))
+                        localization_pause=self._localization_wait_deadline(now+5.)
+                    if now>=localization_pause:raise StepError('LOCALIZATION_LOST')
                     await asyncio.sleep(.05);continue
                 if localization_pause is not None:
                     import logging
@@ -975,7 +1205,20 @@ class RosAdapter(CargoRecovery):
             status = result_future.result().status
             self.navigation_guidance_tracking = False
             self.goal = None
+            if status == 6 and localization_pause is not None:raise StepError('LOCALIZATION_LOST')
+            if status == 6:
+                state=self.telemetry()
+                report=self.navigation_stop_diagnostic(state,motion_started)
+                self.node.get_logger().warning('NAV_STOP_DIAGNOSTIC '+json.dumps(
+                    {'endpointId':endpoint_id,**report},separators=(',',':')))
+                code='NAV_ABORTED'
+                if getattr(self,'localization_required',False) and (
+                        not self._navigation_context(allow_localization_pause=True,state=state)
+                        or state.get('map_pose',{}).get('fresh') is not True):
+                    code='LOCALIZATION_LOST'
+                raise StepError(code,details={'code':code,'navigationDiagnostic':report})
             if status != 4: raise StepError("NAV_CANCELLED" if status == 5 else "NAV_ABORTED")
+            await self.wait_fall_motion_hold()
             mode=getattr(self,'worker',{}).get('navigation_runtime',{}).get('arrival_mode')
             separated=mode in ('POSITION_THEN_SPIN','POSITION_ONLY')
             heading_completed=False
@@ -1012,12 +1255,13 @@ class RosAdapter(CargoRecovery):
             if upload and not upload.done():
                 upload.cancel()
                 await asyncio.gather(upload,return_exceptions=True)
-            if not received: sent.add_done_callback(self._late_cancel)
+            if not received:self._defer_motion_cancel(sent)
             if not await self.stop(): raise StepError("GOAL_STOP_UNCONFIRMED")
 
     async def _move(self, p, meta):
         from .navigation import select_and_move
         self.navigation_guidance_path = None
+        self.navigation_obstacle_route = None
         self.navigation_guidance_tracking = False
         self.cargo_escape_used=False
         self.cargo_arrival_reposition_used=False

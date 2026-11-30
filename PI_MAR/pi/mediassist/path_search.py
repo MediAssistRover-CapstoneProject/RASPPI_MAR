@@ -14,8 +14,20 @@ class PathSearchBudget:
         self.used, self.recovery_used = store.path_search_state(self.selection_id) if store is not None else (0., 0)
         self.started = None
         self.depth = 0
+        self.endpoint_id = None
         self.no_path = False
+        self.unavailable_result = False
         self.infrastructure_pending = False
+
+    def begin_plan(self, endpoint_id):
+        """Keep completed evidence during retries, but never across targets."""
+        if self.endpoint_id != endpoint_id:
+            self.endpoint_id = endpoint_id
+            self.no_path = False
+            self.unavailable_result = False
+            # The budget may expire before the first request for this target.
+            # A previous target's completed result cannot authorize fallback.
+            self.infrastructure_pending = True
 
     @property
     def remaining(self):

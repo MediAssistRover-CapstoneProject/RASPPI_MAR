@@ -24,6 +24,7 @@ class StepWorker:
         self.session_fault = False
         self.shutting_down = False
         self.outbox_wakeup = asyncio.Event()
+        self.heartbeat_requested = False
         self.ack_waiters = {}
         self.staff_qr = None
         self.staff_face = None
@@ -73,7 +74,17 @@ class StepWorker:
             return "ERROR"
         manual = self.manual_context()
         local_busy = bool(manual and manual.manual_drive.busy(manual.gamepad))
-        return "BUSY" if self.active or (mapping and mapping.active) or local_busy else "IDLE"
+        observing = getattr(self.adapter, 'fall_motion_hold', None) is not None
+        return "BUSY" if self.active or (mapping and mapping.active) or local_busy or observing else "IDLE"
+
+    def request_heartbeat(self):
+        self.heartbeat_requested = True
+        self.outbox_wakeup.set()
+
+    def mark_motion_uncertain(self, reason):
+        marker=getattr(self.adapter,'mark_motion_uncertain',None)
+        if marker is not None:marker(reason)
+        else:self.adapter.motion_uncertain=True
 
     def manual_context(self):
         context = self.adapter.mapping or getattr(self.adapter, 'navigation_manual', None)
@@ -227,6 +238,8 @@ class StepWorker:
                          round((accepted_ack_at-accepted_at)*1000),round((time.monotonic()-accepted_ack_at)*1000))
             self.store.set_running(step)
             physical_started=True
+            if step["stepType"]=="MOVE":
+                self.adapter.move_deadline_mono=time.monotonic()+step["timeoutSec"]
             # Route guidance stays on the UI. Robot announcements belong to
             # explicit INTERACT steps before/after MOVE, including ESCORT.
             data=await asyncio.wait_for(self.adapter.perform(step),step["timeoutSec"])
@@ -246,14 +259,23 @@ class StepWorker:
             if isinstance(exc,StepError) and isinstance(exc.details,dict):
                 error_details=exc.details
             status="RECOVERY_REQUIRED" if error in ("BE_ACK_TIMEOUT","CONNECTION_LOST") else "FAILED"
-            logging.warning("Step failed: %s (%s)",error,type(exc).__name__)
+            if error_details is not None and error.startswith('LOCALIZATION_RECOVERY_'):
+                logging.warning('MOVE_LOCALIZATION_WAIT_ENDED job=%s step=%s endpoint=%s code=%s reason=%s map_pose_fresh=%s raw_tf_fresh=%s',
+                                step.get('jobId'),step.get('jobStepId'),error_details.get('endpointId'),error,
+                                error_details.get('localizationReason'),error_details.get('mapPoseFresh'),
+                                error_details.get('rawMapTfFresh'))
+            else:
+                logging.warning("Step failed: %s (%s)",error,type(exc).__name__)
         finally:
+            if step["stepType"]=="MOVE":
+                self.adapter.move_deadline_mono=None
             if status!="SUCCEEDED" and self.adapter.mapping and self.adapter.mapping.active:
                 try:
                     await self.adapter.mapping.abort("ABORTED")
                 except Exception:
-                    self.adapter.motion_uncertain=True
+                    self.mark_motion_uncertain('MAPPING_ABORT_UNCONFIRMED')
             is_mapping = step['stepType']=='EXECUTE_SENSING' and step['params'].get('sensing_type')=='MAPPING'
+            cause_error,cause_details=error,error_details
             if step["stepType"] in ("MOVE","CONTROL_HARDWARE") or is_mapping or (status!="SUCCEEDED" and step["stepType"]!="INTERACT"):
                 try:
                     stop_confirmed=(await self.adapter.stop()) is True
@@ -269,8 +291,12 @@ class StepWorker:
                 status='FAILED'
             if getattr(self.adapter,"motion_uncertain",False):
                 status,error="RECOVERY_REQUIRED","PHYSICAL_STOP_UNCONFIRMED"
+                stop_confirmed=False
                 error_details=None
             details=None if not error else error_details or {"code":error}
+            if error=='PHYSICAL_STOP_UNCONFIRMED' and cause_error and cause_error!=error:
+                details={**details,'causeCode':cause_error}
+                if cause_details is not None:details['causeDetails']=cause_details
             result={"status":status,"result":data,"errorCode":error,
                     "details":details,
                     "physicalStopConfirmed":stop_confirmed,
@@ -334,7 +360,7 @@ class StepWorker:
             try:
                 await self.adapter.mapping.abort("ABORTED")
             except Exception:
-                self.adapter.motion_uncertain=True
+                self.mark_motion_uncertain('MAPPING_ABORT_UNCONFIRMED')
         try:
             if getattr(self.adapter,"goal",None) is not None or getattr(self.adapter,"plan_goal",None) is not None:
                 stopped=await self.adapter.stop()
@@ -350,7 +376,7 @@ class StepWorker:
                 if not local:self.adapter.lease_message(False)
                 logging.info("Connection ended; no active worker goal")
         except Exception as exc:
-            self.adapter.motion_uncertain=True
+            self.mark_motion_uncertain('DISCONNECT_STOP_UNCONFIRMED')
             logging.warning("Stop unavailable: %s",type(exc).__name__)
 
     async def publish(self, send):
@@ -358,7 +384,8 @@ class StepWorker:
         while True:
             self.outbox_wakeup.clear()
             now=time.monotonic()
-            if now-last_heartbeat>=self.cfg["heartbeat_sec"]:
+            if self.heartbeat_requested or now-last_heartbeat>=self.cfg["heartbeat_sec"]:
+                self.heartbeat_requested = False
                 status=self.status()
                 self.publish_voice_state(status)
                 await send(self.store.transient("HEARTBEAT",{
@@ -384,7 +411,7 @@ class StepWorker:
                     count+=1
                     # A slow PUBACK must not postpone the next heartbeat behind
                     # the remaining replay batch. No change to protocol timeouts.
-                    if count>=4 or time.monotonic()-last_heartbeat>=self.cfg['heartbeat_sec']:
+                    if self.heartbeat_requested or count>=4 or time.monotonic()-last_heartbeat>=self.cfg['heartbeat_sec']:
                         break
             # A new acceptance/start/result wakes this loop immediately. Heartbeat
             # and durable retransmission keep their existing independent deadlines.

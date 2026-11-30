@@ -339,7 +339,7 @@ class MappingNavigator:
             self.adapter.clear_navigation_velocity()
             sent=self.adapter.nav.send_goal_async(request)
             try:handle=await self.adapter.future(sent,timeout=2)
-            except BaseException:sent.add_done_callback(self.adapter._late_cancel);raise
+            except BaseException:self.adapter._defer_motion_cancel(sent);raise
             if not handle.accepted:
                 self.exploration.exclude_goal(goal,now,ttl=20.,radius=.25)
                 self.side_pending=True

@@ -9,6 +9,7 @@
 
 namespace mar_navigation {
 struct SE2Pose { double x, y, yaw; };
+struct BlockedCell { int x=0, y=0, cost=-1; };
 inline double wrap_angle(double a) { return std::atan2(std::sin(a), std::cos(a)); }
 
 class FootprintSweep {
@@ -37,14 +38,17 @@ class FootprintSweep {
     return costs_[static_cast<unsigned>((y-origin_y)/resolution)*width+
                   static_cast<unsigned>((x-origin_x)/resolution)];
   }
-  bool poseClear(const SE2Pose & pose) const {
+  bool poseClear(const SE2Pose & pose, double reserve=0., BlockedCell * hit=nullptr) const {
     if (footprint_.size()<3 || !std::isfinite(pose.x+pose.y+pose.yaw)) return false;
     const double c=std::cos(pose.yaw),s=std::sin(pose.yaw);
     std::vector<Point> polygon;polygon.reserve(footprint_.size());
     double lo_x=1e30,lo_y=1e30,hi_x=-1e30,hi_y=-1e30;
     for (const auto & p : footprint_) {
-      Point q{(pose.x+c*p.x-s*p.y-origin_x)/resolution,
-              (pose.y+s*p.x+c*p.y-origin_y)/resolution};
+      // MAR uses an axis-aligned body rectangle in base_footprint. Reserve is
+      // additional space for choosing a turn, separate from collision padding.
+      const double px=p.x+std::copysign(reserve,p.x),py=p.y+std::copysign(reserve,p.y);
+      Point q{(pose.x+c*px-s*py-origin_x)/resolution,
+              (pose.y+s*px+c*py-origin_y)/resolution};
       polygon.push_back(q);lo_x=std::min(lo_x,q.x);hi_x=std::max(hi_x,q.x);
       lo_y=std::min(lo_y,q.y);hi_y=std::max(hi_y,q.y);
     }
@@ -56,16 +60,20 @@ class FootprintSweep {
         -blocked_[(y1+1)*stride+x0]+blocked_[y0*stride+x0]==0) return true;
     for (int y=y0;y<=y1;++y) for (int x=x0;x<=x1;++x) {
       if (costs_[y*width+x]<254) continue;
-      if (overlaps(polygon,x,y)) return false;
+      if (overlaps(polygon,x,y)) {
+        if (hit) *hit={x,y,costs_[y*width+x]};
+        return false;
+      }
     }
     return true;
   }
-  bool sweepClear(const SE2Pose & from,const SE2Pose & to,double turn) const {
+  bool sweepClear(const SE2Pose & from,const SE2Pose & to,double turn,
+                  double reserve=0.,BlockedCell * hit=nullptr) const {
     const auto steps=std::max(1,static_cast<int>(std::ceil(std::max(
       std::hypot(to.x-from.x,to.y-from.y)/(.5*resolution),std::abs(turn)/(2.*M_PI/180.)))));
     for (int i=0;i<=steps;++i) {
       const double t=static_cast<double>(i)/steps;
-      if (!poseClear({from.x+t*(to.x-from.x),from.y+t*(to.y-from.y),from.yaw+t*turn})) return false;
+      if (!poseClear({from.x+t*(to.x-from.x),from.y+t*(to.y-from.y),from.yaw+t*turn},reserve,hit)) return false;
     }
     return true;
   }

@@ -55,13 +55,18 @@ class AuthorizationTests(unittest.TestCase):
 class ReportingTests(unittest.IsolatedAsyncioTestCase):
     async def test_slow_display_upload_cannot_hold_motion_and_coalesces_paths(self):
         adapter=object.__new__(RosAdapter);gate=asyncio.Event();sent=[]
-        async def publish(body):sent.append(body);await gate.wait()
+        def path(x):
+            return dict(jobStepId='step',endpointId='goal',initializationRevision=1,
+                        points=[dict(xM=x,yM=0),dict(xM=5,yM=0)])
+        async def publish(body):sent.append(body['points'][0]['xM']);await gate.wait()
         adapter._publish_plan=publish
-        adapter._report_plan('first');await asyncio.sleep(0)
+        adapter._report_plan(path(1));await asyncio.sleep(0)
         first=adapter.navigation_plan_upload
-        adapter._report_plan('obsolete');adapter._report_plan('latest')
-        self.assertIs(adapter.navigation_plan_upload,first);self.assertEqual(sent,['first'])
-        gate.set();await first;self.assertEqual(sent,['first','latest'])
+        adapter._report_plan(path(2));adapter._report_plan(path(3))
+        self.assertIs(adapter.navigation_plan_upload,first);self.assertEqual(sent,[1])
+        gate.set();await first;self.assertEqual(sent,[1,3])
+        adapter._report_plan(path(3))
+        self.assertIs(adapter.navigation_plan_upload,first)
 
 class ClearanceTests(unittest.TestCase):
     def test_one_centimetre_profile_passes_alongside_wall_but_brakes_towards_it(self):

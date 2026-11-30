@@ -253,10 +253,10 @@ toàn ảnh hoặc tự suy vị trí từ khung người khi thiếu keypoint. 
 `FALL_MONITOR_HEALTH` gồm `location_reason` và số pixel depth hợp lệ tại điểm
 đo để phân biệt thiếu depth, hai điểm trùng nhau, sai calibration và thiếu TF.
 
-## Thùng gắn cứng phía sau khi MOVE trên map đã lưu
+## Thùng gắn cứng phía sau khi quét hoặc chạy trên bản đồ
 
-Quét map giữ thân robot trần. Thùng gắn **cứng, thẳng và ở giữa** được cấu hình
-riêng cho navigation; không dùng cấu hình này cho xe kéo có khớp quay. Đo phần
+Thùng phải gắn **cứng, thẳng và ở giữa**. Cấu hình này dành cho thùng cố định.
+Đo phần
 nhô thêm từ mép sau robot, kể cả giá đỡ. Sau khi dừng stack, trong container:
 
 ```sh
@@ -270,10 +270,11 @@ pi/.venv/bin/python tools/configure_navigation_geometry.py \
 Với biên trần front=.109, rear=.104, left/right=.086 m từ `base_footprint`,
 thân cộng thùng có rear=.184 m, tổng dài .293 m và rộng .172 m. Hình chữ nhật
 bao dùng chiều rộng robot cả phần đuôi (dư 1,1 cm mỗi bên so với thùng 15 cm).
-Nav2 tính riêng padding 2 cm ở mỗi cạnh, nên hình bao có đệm là 33,3 × 21,2 cm.
+Nav2 cộng đệm 1 cm mỗi cạnh, nên hình bao có đệm là 31,3 × 19,2 cm.
 
 Lệnh cấu hình lưu mặc định `cargo` cho **những phiên saved-map mới**; không
-đổi footprint/tốc độ quét map, hardware profile gốc, URL, TLS hay asset map.
+đổi footprint mặc định khi quét map. Lệnh quét có thể chọn cùng kích thước đã lưu
+hoặc nhận hai số đo riêng cho lượt chạy đó. Tốc độ quét dùng cấu hình hiện có.
 Chạy navigation từ cấu hình worker gốc; không đưa cấu hình phiên đã sinh làm
 đầu vào để cộng chiều dài thêm lần nữa:
 
@@ -281,13 +282,19 @@ Chạy navigation từ cấu hình worker gốc; không đưa cấu hình phiên
 zsh tools/navigation_session.zsh --session-id SESSION_ID --load-profile cargo
 # Khi tháo thùng và vẫn muốn MOVE trên map đã lưu:
 zsh tools/navigation_session.zsh --session-id SESSION_ID --load-profile bare
-# Quét map mới không gắn thùng:
-zsh tools/robot.zsh run
+# Quét map mới khi gắn thùng, dùng kích thước đã lưu:
+zsh tools/robot.zsh run --mode mapping --load-profile cargo
+# Quét với kích thước đo trực tiếp, tính bằng mét:
+zsh tools/robot.zsh run --mode mapping --load-profile cargo \
+  --cargo-rear-extension-m 0.08 --cargo-width-m 0.15
+# Quét map mới khi tháo thùng:
+zsh tools/robot.zsh run --mode mapping --load-profile bare
 ```
 
 Phiên navigation mới mặc định `--travel-policy FORWARD_PATH`: robot quay theo
 path rồi tiến/cua để dẫn đường. Đi ngang/lùi ngắn vẫn dành cho phục hồi đã
-kiểm tra khoảng trống; quét map giữ cấu hình riêng. Chỉ chọn
+kiểm tra khoảng trống. Quét map dùng footprint của lượt chạy cho frontier,
+costmap và phanh LiDAR. Chỉ chọn
 `--travel-policy HOLONOMIC` khi muốn giữ hướng thân và dịch ngang khi đi bình
 thường. Đổi chính sách cần mở lại phiên, không đổi controller giữa MOVE.
 
@@ -630,9 +637,12 @@ phục vụ xác minh gần sàn và vị trí người; không được trình 
 thành vị trí bệnh nhân. Cooldown gắn người phát sinh sự kiện, không gắn một
 ứng viên khác trong ảnh. Lỗi gửi không tạo cooldown chung cho mọi người.
 
-Triển khai BE với migration V70/V71 trước, sau đó AI và Pi khi stack dừng.
-Nhóm cũ giữ `NEAR_DOOR_OBSTRUCTION`; chỉ bật chính sách mới bằng API cập nhật
-nhóm sau khi BE đã deploy. Mẫu tuần tra V2 mới bỏ checkpoint `BLOCKED` khi
+Triển khai BE với migration V70/V71/V72 trước, sau đó AI và Pi khi stack dừng.
+V72 thống nhất nhóm dùng duy nhất `ON_PATH_UNAVAILABLE`, giữ ngân sách đã có
+(mặc định 10 giây) và giữ `allowFallback`; false vẫn tắt chuyển điểm. Pi đã
+chỉ nhận chính sách này nên không cần bản vá runtime riêng cho việc bỏ enum
+cũ. Tạo job mới sau migration, không tiếp tục snapshot chính sách đã bỏ.
+Mẫu tuần tra V2 mới bỏ checkpoint `BLOCKED` khi
 hết thành viên; workflow V1 đã phát hành giữ nguyên định nghĩa cũ. Không chạy
 `tools/export_contract.py` để thay catalog đã pin chỉ vì hai capability này;
 `path_search` là extension có thương lượng, không đổi MAR-STEP-2.

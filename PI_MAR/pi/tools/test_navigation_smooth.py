@@ -58,7 +58,7 @@ class TrackingTests(unittest.TestCase):
         gate=self.locked();sample=loc.evidence(8);sample['scan_match']=.5
         self.assertTrue(gate.update(3.6,sample)['ready'])
         self.assertTrue(gate.update(4.3,sample)['ready'])
-        self.assertFalse(gate.update(4.6,sample)['ready'])
+        self.assertFalse(gate.update(3.6+gate.cfg['tracking_quality_grace_sec']+.01,sample)['ready'])
         for key,value in [('tf_fresh',False),('scan_age_sec',2.),('odom_age_sec',2.),('body_clear',False),('scan_match',.1)]:
             gate=self.locked();bad={**sample,key:value}
             with self.subTest(key=key):self.assertFalse(gate.update(3.6,bad)['ready'])
@@ -199,7 +199,11 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
                 if ready:await a._wait_navigation_server(client,'PLANNER_UNAVAILABLE')
                 else:
                     with self.assertRaisesRegex(StepError,'PLANNER_UNAVAILABLE'):await a._wait_navigation_server(client,'PLANNER_UNAVAILABLE')
-            self.assertGreater(a.hold_navigation_velocity.call_count,0);self.assertLess(clock[0],8.2)
+            self.assertGreater(a.hold_navigation_velocity.call_count,0)
+            if ready:
+                self.assertLess(clock[0],.5)
+            else:
+                self.assertLess(clock[0],15.2)
     async def test_slow_event_replay_yields_to_due_heartbeat(self):
         from mediassist.step_worker import StepWorker
         clock=[10.];sent=[];store=Mock()
@@ -212,8 +216,11 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
             sent.append(event['messageType'])
             if len(sent)==3:raise asyncio.CancelledError()
             clock[0]+=1.1 if event['messageType']=='STEP_RESULT' else 0.
-        async def sleep(_):clock[0]+=.2
-        with patch('mediassist.step_worker.time.monotonic',side_effect=lambda:clock[0]),patch('mediassist.step_worker.asyncio.sleep',side_effect=sleep):
+        async def wait_for(waiter, timeout):
+            waiter.close()
+            clock[0]+=timeout
+            raise asyncio.TimeoutError
+        with patch('mediassist.step_worker.time.monotonic',side_effect=lambda:clock[0]),patch('mediassist.step_worker.asyncio.wait_for',side_effect=wait_for):
             with self.assertRaises(asyncio.CancelledError):await w.publish(send)
         self.assertEqual(sent,['HEARTBEAT','STEP_RESULT','HEARTBEAT'])
 
@@ -277,14 +284,14 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
         context={k:session.CTX[k] for k in ('session_id','map_id','map_asset_hash')}
         context.update(initialization_revision=2,profile_hash='b'*64)
         store=Mock();store.cached_command.return_value=False;store.previous.return_value=None
-        store.blocked.return_value=False;store.emit.return_value={'messageId':'event'}
+        store.blocked.return_value=False;store.cancelled.return_value=False;store.emit.return_value={'messageId':'event'}
         adapter=N(mapping=None,motion_uncertain=False,navigation_profile_hash='b'*64,
             telemetry=lambda:{'localization':dict(ready=False,age_sec=.1,initialization_revision=2)},
             perform=AsyncMock(side_effect=StepError('LOCALIZATION_NOT_READY')),stop=AsyncMock(return_value=True))
         worker=StepWorker({'robot_id':'robot','navigation_session':session.CTX},{},store,adapter)
         worker.acknowledged=AsyncMock()
         command=dict(commandType='EXECUTE_STEP',commandId='cmd',correlationId='correlation',expiresAt='2099-01-01T00:00:00Z',
-            navigationContext=context,step=dict(stepType='MOVE',params={},timeoutSec=10))
+            navigationContext=context,step=dict(jobId='job',jobStepId='step',stepType='MOVE',params={},timeoutSec=10))
         with patch('mediassist.step_worker.validate_command'),patch('mediassist.step_worker.validate_step'):
             await worker.command(command);await worker.task
         store.accept.assert_called_once();adapter.stop.assert_awaited_once()

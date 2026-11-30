@@ -103,19 +103,27 @@ class WorkerAdapter(RosAdapter):
 
     async def stop(self):
         async with self.stop_lock:
+            requested_at=time.monotonic()
             if not self.rclpy.ok(context=self.node.context):
-                self.motion_uncertain = True
+                self.mark_motion_uncertain('ROS_CONTEXT_UNAVAILABLE')
                 return False
             stopped = await super().stop()
             if not stopped:
                 return False
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                odom = self.telemetry().get("odom_speed")
-                if odom and odom["age_sec"] <= 0.5 and odom["value"] <= 0.01:
-                    return True
+                # Use the receive timestamp directly. Reconstructing it from
+                # telemetry age after TF work can make an old sample look new.
+                with self.lock:sample=self.samples.get('odom_speed')
+                speed,sampled_at=sample if sample else (None,None)
+                now=time.monotonic()
+                if (type(sampled_at) in (int,float) and type(speed) in (int,float)
+                        and math.isfinite(sampled_at) and math.isfinite(speed)
+                        and requested_at<=sampled_at<=now and now-sampled_at<=.5
+                        and 0<=speed<=.01):
+                    return self._confirm_motion_stopped()
                 await asyncio.sleep(0.05)
-            self.motion_uncertain = True
+            self.mark_motion_uncertain('ODOMETRY_STOP_PENDING')
             return False
 
     def stationary_for_handover(self):

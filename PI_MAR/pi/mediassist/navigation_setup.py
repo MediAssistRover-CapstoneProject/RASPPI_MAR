@@ -179,8 +179,8 @@ def nav2_params(base, controller, footprint, speed=0.05, angular=0.3, mecanum=Fa
                 # padded rectangle can turn. A Dubins radius cannot model this.
                 result['planner_server']['ros__parameters']['GridBased']={
                     'plugin':'mar_navigation::ForwardPivotPlanner','max_planning_time':2.,
-                    'max_iterations':200000,'rotation_cost':.10,'cost_penalty':.8,'pivot_penalty':.08,
-                    'goal_tolerance':.025,'direct_cost_threshold':200.,
+                    'max_iterations':200000,'rotation_cost':.10,'cost_penalty':1.6,'pivot_penalty':.08,
+                    'goal_tolerance':.025,'direct_cost_threshold':160.,
                     'respect_goal_heading':False}
             if forward_pivot:
                 # The native controller owns the actual remaining turn sweep.

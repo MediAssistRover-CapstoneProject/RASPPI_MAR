@@ -1,7 +1,4 @@
-"""Relay early AI candidates; BE alone owns patrol suspension and its lease.
-
-No motor commands, depth/TF gate, second inference or per-frame HTTP callbacks.
-"""
+"""Hold local patrol motion while BE commits a scoped observation."""
 import asyncio
 import hashlib
 import json
@@ -58,6 +55,15 @@ class FallObservation:
         self.cooldowns = []
         self.key = None
         self.next_candidate = 0.
+        self.gate_counts = {}
+
+    def _count_gate(self, reason):
+        self.gate_counts[reason] = self.gate_counts.get(reason, 0) + 1
+
+    def diagnostics(self):
+        counts = self.gate_counts
+        self.gate_counts = {}
+        return counts
 
     async def request(self, path, body=None):
         raw = await asyncio.to_thread(self.observer.be.request, path, body, timeout=2.)
@@ -73,6 +79,9 @@ class FallObservation:
         if not isinstance(overlay, dict):return None
         items = overlay.get('detections', [])
         if not isinstance(items, list):return None
+        if self.key is not None and overlay.get('tracking_revision') is not None:
+            if overlay['tracking_revision'] != self.key[1]:return None
+            items = [item for item in items if isinstance(item, dict) and item.get('track_id') == self.key[2]]
         ranked = sorted(((overlap(self.box, box), item) for item in items if isinstance(item, dict)
                          and (box := bbox(item.get('bbox'))) is not None),
                         key=lambda value: value[0], reverse=True)
@@ -84,42 +93,67 @@ class FallObservation:
 
     def offer(self, worker, result, captured_at, captured_mono, provider_session):
         if not self.enabled:
+            self._count_gate('PAUSE_DISABLED')
             return
         now = time.monotonic()
         match = self.matched(result)
         if self.body is not None and captured_mono >= self.fresh_after:
             self.latest = (captured_mono, match.get('state') if match else None)
             if match is not None:self.box = bbox(match['bbox'])
-        if self.task is not None or now < self.next_candidate:
-            return
         candidate = result.get('observation_candidate')
+        if self.task is not None:
+            if isinstance(candidate, dict):self._count_gate('OBSERVATION_ALREADY_ACTIVE')
+            return
+        if now < self.next_candidate:
+            if isinstance(candidate, dict):self._count_gate('LOCAL_CANDIDATE_COOLDOWN')
+            return
+        if candidate is None:
+            self._count_gate('AI_CANDIDATE_NONE')
+            return
+        self._count_gate('AI_CANDIDATE_SEEN')
         step = worker.active
-        if (not isinstance(candidate, dict) or type(candidate.get('version')) is not int or candidate.get('version') != 1
+        if not isinstance(candidate, dict):
+            self._count_gate('CANDIDATE_INVALID_SHAPE')
+            return
+        if (type(candidate.get('version')) is not int or candidate.get('version') != 1
                 or not isinstance(candidate.get('reason'), str) or candidate.get('reason') not in REASONS
                 or candidate.get('phase') != 'OBSERVATION_CANDIDATE'
-                or type(candidate.get('track_id')) is not int or candidate['track_id'] < 0
-                or not step or step.get('stepType') != 'MOVE' or step.get('params', {}).get('mode') != 'PATROL'
-                or not worker.connection_ready or worker.shutting_down or worker.session_fault
-                or not 0 <= now-captured_mono <= 1.5):
+                or type(candidate.get('track_id')) is not int or candidate['track_id'] < 0):
+            self._count_gate('CANDIDATE_INVALID_FIELDS')
+            return
+        if not step or step.get('stepType') != 'MOVE' or step.get('params', {}).get('mode') != 'PATROL':
+            self._count_gate('STEP_NOT_PATROL_MOVE')
+            return
+        if not worker.connection_ready or worker.shutting_down or worker.session_fault:
+            self._count_gate('WORKER_NOT_READY')
+            return
+        if not 0 <= now-captured_mono <= 1.5:
+            self._count_gate('FRAME_STALE')
             return
         duration = candidate.get('continuous_duration_sec')
         box = bbox(candidate.get('bbox'))
         quality = candidate.get('visual_quality', {})
         if (type(duration) not in (int, float) or not math.isfinite(duration) or duration < .5
                 or box is None or not isinstance(quality, dict)):
+            self._count_gate('CANDIDATE_QUALITY_MISSING')
             return
         try:tracking_revision = str(UUID(candidate.get('tracking_revision')))
-        except (ValueError, TypeError, AttributeError):return
+        except (ValueError, TypeError, AttributeError):
+            self._count_gate('TRACKING_REVISION_INVALID')
+            return
         for key, minimum in (('person_confidence', .4), ('min_keypoint_confidence', .5)):
             confidence = quality.get(key)
             if type(confidence) not in (int, float) or not math.isfinite(confidence) or not minimum <= confidence <= 1:
+                self._count_gate('POSE_CONFIDENCE_LOW')
                 return
         key = provider_session, tracking_revision, candidate['track_id']
         self.cooldowns = [(until, old) for until, old in self.cooldowns if until > now][-64:]
         if any(key == old for _, old in self.cooldowns):
+            self._count_gate('TRACK_COOLDOWN')
             return
         manual = worker.manual_context()
         if manual is not None and manual.manual_drive.busy(manual.gamepad):
+            self._count_gate('MANUAL_DRIVE_ACTIVE')
             return
         capture_id = hashlib.sha256((provider_session + ':' + tracking_revision
                                     + ':' + captured_at).encode()).hexdigest()
@@ -132,6 +166,17 @@ class FallObservation:
         self.latest = None
         self.reporting = self.incident_reported = False
         self.fresh_after = math.inf
+        self._count_gate('OBSERVATION_REQUEST_STARTED')
+        logging.info('FALL_OBSERVATION_CANDIDATE_ACCEPTED step=%s track=%d reason=%s duration=%.2f',
+                     step['jobStepId'], candidate['track_id'], candidate['reason'], min(duration, 30.))
+        begin_hold = getattr(worker.adapter, 'begin_fall_motion_hold', None)
+        if begin_hold is not None:
+            try:
+                begin_hold(self.body['observationId'])
+                logging.info('FALL_OBSERVATION_LOCAL_HOLD observation=%s step=%s',
+                             self.body['observationId'], step['jobStepId'])
+            except Exception as error:
+                logging.warning('FALL_OBSERVATION_LOCAL_HOLD_FAILED code=%s', type(error).__name__)
         self.task = asyncio.create_task(self.run(worker, dict(self.body)))
 
     def report_id(self, result, captured_mono):
@@ -167,19 +212,30 @@ class FallObservation:
                     await asyncio.sleep(.5)
             logging.info('FALL_OBSERVATION_REQUESTED observation=%s step=%s', body['observationId'], body['jobStepId'])
             while time.monotonic() < deadline:
-                if value.get('state') in TERMINAL or self.incident_reported:
+                if value.get('state') in TERMINAL:
+                    logging.info('FALL_OBSERVATION_TERMINAL observation=%s state=%s reason=%s',
+                                 body['observationId'], value.get('state'), value.get('completionReason'))
+                    completed = True
+                    return
+                if self.incident_reported:
                     completed = True
                     return
                 now = time.monotonic()
                 if value.get('stopConfirmedAt') is not None:
                     if stop_seen is None:
+                        settle_seconds = float(value.get('settleSeconds', .5))
+                        observe_seconds = float(value.get('observeSeconds', 3.))
+                        if not (0 <= settle_seconds <= 5 and 0 < observe_seconds <= 15):
+                            raise ValueError('INVALID_OBSERVATION_WINDOW')
                         stop_seen = now
-                        self.fresh_after = now + .5
+                        self.fresh_after = now + settle_seconds
                     active = worker.active
                     manual = worker.manual_context()
                     preempted = (active is not None and active.get('jobStepId') != body['jobStepId']
                                  or manual is not None and manual.manual_drive.busy(manual.gamepad))
                     if preempted or worker.shutting_down or worker.session_fault:
+                        if value.get('state') != 'OBSERVING':
+                            return
                         await self.request(path + '/complete', {'outcome': 'INCONCLUSIVE'})
                         completed = True
                         return
@@ -188,18 +244,18 @@ class FallObservation:
                         # The verification window must be continuously stationary;
                         # new motion never extends the BE's bounded lease.
                         observe_started = None
-                        self.fresh_after = now + .5
+                        self.fresh_after = now + settle_seconds
                     if now >= self.fresh_after and not moving and observe_started is None:
                         observe_started = now
                         logging.info('FALL_OBSERVATION_STOPPED observation=%s', body['observationId'])
-                    if observe_started is not None and now-observe_started >= 3.:
+                    if observe_started is not None and now-observe_started >= observe_seconds:
                         # A full fall event may be in flight. Its atomic BE commit
                         # replaces this hold with INCIDENT before releasing it.
                         if self.reporting:
                             await asyncio.sleep(.25)
                             continue
                         latest = self.latest
-                        clear = latest is not None and now-latest[0] <= 1.5 and latest[1] in (None, 'PERSON')
+                        clear = latest is not None and now-latest[0] <= 1.5 and latest[1] == 'PERSON'
                         outcome = 'CLEAR' if clear else 'INCONCLUSIVE'
                         await self.request(path + '/complete', {'outcome': outcome})
                         logging.info('FALL_OBSERVATION_COMPLETED observation=%s outcome=%s', body['observationId'], outcome)
@@ -210,9 +266,11 @@ class FallObservation:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            # Leave cleanup to BE's durable expiry; never resume locally.
-            logging.info('FALL_OBSERVATION_UNAVAILABLE code=%s', type(error).__name__)
+            logging.info('FALL_OBSERVATION_UNAVAILABLE code=%s', getattr(error, 'code', type(error).__name__))
         finally:
+            finish_hold = getattr(worker.adapter, 'end_fall_motion_hold', None)
+            if finish_hold is not None:
+                finish_hold(body['observationId'])
             now = time.monotonic()
             if self.key is not None:self.cooldowns.append((now+20., self.key))
             self.next_candidate = now + (10. if completed else 15.)
@@ -220,6 +278,11 @@ class FallObservation:
             self.key = None
             self.fresh_after = math.inf
             self.task = None
+            # Publish the stopped/available state after releasing the local
+            # hold so BE can resume without waiting for the periodic tick.
+            request_heartbeat = getattr(worker, 'request_heartbeat', None)
+            if request_heartbeat is not None:
+                request_heartbeat()
 
     async def close(self):
         task = self.task

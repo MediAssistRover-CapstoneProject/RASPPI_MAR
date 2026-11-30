@@ -14,9 +14,10 @@ import signal
 import sqlite3
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pi'))
@@ -454,6 +455,12 @@ def main():
     parser.add_argument('--config', type=Path)
     parser.add_argument('--ready-timeout', type=int, default=90)
     parser.add_argument('--mode', choices=('mapping','navigation'), default='mapping')
+    parser.add_argument('--load-profile', choices=('bare','cargo'),
+                        help='Mapping run only: select the physical footprint for this run')
+    parser.add_argument('--cargo-rear-extension-m', type=float,
+                        help='Cargo profile only: measured extension behind the bare body, in metres')
+    parser.add_argument('--cargo-width-m', type=float,
+                        help='Cargo profile only: measured width of the rigid centred box, in metres')
     parser.add_argument('--nav2-params', type=Path)
     parser.add_argument('--wheels-lifted', action='store_true')
     parser.add_argument('--pid', type=int, help='stop only: explicitly stop one recognized leftover component tree')
@@ -465,6 +472,12 @@ def main():
         parser.error('--reuse-stop-tests is only valid with enable-mapping')
     if args.pid is not None and args.action != 'stop':
         parser.error('--pid is only valid with stop')
+    if args.load_profile is not None and (args.action != 'run' or args.mode != 'mapping'):
+        parser.error('--load-profile is only valid with run --mode mapping')
+    dimensions = (args.cargo_rear_extension_m, args.cargo_width_m)
+    if any(value is not None for value in dimensions) and (
+            args.load_profile != 'cargo' or None in dimensions):
+        parser.error('--cargo-rear-extension-m and --cargo-width-m require --load-profile cargo and must be supplied together')
     if sys.platform != 'linux' or not Path('/opt/ros/humble').is_dir():
         raise RuntimeError('Run inside MentorPi Ubuntu/ROS Humble container')
     if not 15 <= args.ready_timeout <= 180:
@@ -526,6 +539,15 @@ def main():
         return
     if args.mode=='navigation' and args.action!='run':raise RuntimeError('NAVIGATION_MODE_REQUIRES_RUN')
     validate_mode(args.action, cfg, hardware, args.mode)
+    geometry = None
+    if args.load_profile is not None:
+        from mediassist.navigation_geometry import session_geometry
+        if dimensions[0] is not None:
+            cfg['navigation_geometry'] = {
+                **cfg.get('navigation_geometry', {'default_profile': 'bare'}),
+                'cargo': {'rear_extension_m': dimensions[0], 'width_m': dimensions[1]},
+            }
+        cfg, hardware, geometry = session_geometry(cfg, hardware, args.load_profile)
     if args.mode=='navigation':
         from mediassist.map_tools import map_fingerprint
         map_yaml=Path(cfg.get('navigation_runtime',{}).get('map_yaml','')).resolve(strict=True)
@@ -537,7 +559,17 @@ def main():
     vendor_file = Path('/home/ubuntu/ros2_ws/src/slam/launch/include/robot.launch.py')
     if not vendor_file.is_file():
         raise RuntimeError('VENDOR_SLAM_MISSING: ' + str(vendor_file))
-    with locked(state_dir, config):
+    with locked(state_dir, config), ExitStack() as resources:
+        if geometry is not None:
+            from mediassist.be_token import write_private
+            runtime = Path(resources.enter_context(TemporaryDirectory(prefix='mapping-profile-', dir=state_dir)))
+            hw_file = runtime / 'hardware.json'
+            write_private(hw_file, json.dumps(hardware))
+            cfg.update(hardware_profile=str(hw_file), stack_state_dir=str(state_dir), mapping_geometry=geometry)
+            config = runtime / 'worker.json'
+            write_private(config, json.dumps(cfg))
+            cfg, hardware = load(config)
+            say('MAPPING_FOOTPRINT ' + json.dumps(geometry, separators=(',', ':')))
         try:
             become_subreaper()
         except OSError as exc:

@@ -1,4 +1,4 @@
-"""Configure a fixed rear box for saved-map MOVE; mapping stays bare."""
+"""Save dimensions of a fixed rear box for navigation and opt-in mapping."""
 import argparse
 import copy
 import json
@@ -37,8 +37,8 @@ def main():
             write_configuration(config, candidate, hw)
     print('NAVIGATION_GEOMETRY_APPLIED' if args.apply else 'PLAN_ONLY')
     print(json.dumps(evidence, indent=2))
-    print('Mapping keeps its bare footprint. New saved-map sessions default to:', args.default_profile)
-    print('Use --load-profile bare or --load-profile cargo when starting navigation to override.')
+    print('New saved-map sessions default to:', args.default_profile)
+    print('Choose --load-profile cargo for a mapping run with this box or bare after removing it.')
 
 
 if __name__ == '__main__':

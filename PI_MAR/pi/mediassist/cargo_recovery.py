@@ -34,16 +34,35 @@ def blocked_motion_reason(state):
     return reason if all(type(v) in (int,float) and abs(v)<.005 for v in applied) else None
 
 
-def live_route_blocker(grid,pose,target,extent,points):
+def live_route_blocker(grid,pose,target,extent,points,route=None):
     """A cluster newly occupying mapped free floor on the approach to the goal.
 
     This is passive failure evidence only, never permission to issue velocity.
     Existing map walls and isolated scan noise do not establish a closed approach.
     """
-    dx,dy=target['x_m']-pose['x_m'],target['y_m']-pose['y_m']
-    length=math.hypot(dx,dy)
-    if not .05<length<=2.:return False
-    ux,uy=dx/length,dy/length
+    origin=(pose['x_m'],pose['y_m'])
+    destination=(target['x_m'],target['y_m'])
+    if not route and not .05<math.dist(origin,destination)<=2.:return False
+    route=route or (origin,destination)
+    segments=[];progress=0.
+    for start,end in zip(route,route[1:]):
+        length=math.dist(start,end)
+        if length<=1e-6:continue
+        segments.append((start,((end[0]-start[0])/length,(end[1]-start[1])/length),length,progress))
+        progress+=length
+    if not segments:return False
+
+    def project(x,y,segment):
+        (sx,sy),(ux,uy),length,offset=segment
+        dx,dy=x-sx,y-sy
+        along=max(0.,min(length,dx*ux+dy*uy))
+        return math.hypot(dx-along*ux,dy-along*uy),offset+along
+
+    distance,progress=min(project(*origin,segment) for segment in segments)
+    if distance>max(extent['left'],extent['right']):return False
+    ahead=[segment for segment in segments
+           if segment[3]+segment[2]>progress and segment[3]<progress+1.2]
+    if not ahead:return False
     c,s=math.cos(pose['yaw_rad']),math.sin(pose['yaw_rad'])
     ox,oy,angle=grid['origin'];gc,gs=math.cos(angle),math.sin(angle)
     resolution=grid['resolution'];w,h=grid['width'],grid['height'];raw=grid['data']
@@ -52,15 +71,15 @@ def live_route_blocker(grid,pose,target,extent,points):
     for x,y in points:
         if not math.isfinite(x) or not math.isfinite(y):continue
         wx,wy=pose['x_m']+c*x-s*y,pose['y_m']+s*x+c*y
-        rx,ry=wx-pose['x_m'],wy-pose['y_m'];along=rx*ux+ry*uy;across=-rx*uy+ry*ux
-        if not .05<along<min(1.2,length) or abs(across)>half_width:continue
+        distance,along=min(project(wx,wy,segment) for segment in ahead)
+        if not .05<along-progress<1.2 or distance>half_width:continue
         gx,gy=math.floor((gc*(wx-ox)+gs*(wy-oy))/resolution),math.floor((-gs*(wx-ox)+gc*(wy-oy))/resolution)
         if not (margin<=gx<w-margin and margin<=gy<h-margin):continue
         if any(not 0<=raw[j*w+i]<=25 for j in range(gy-margin,gy+margin+1) for i in range(gx-margin,gx+margin+1)):continue
-        hits.append((along,across))
-    for along,_ in hits:
-        cluster=[across for distance,across in hits if abs(distance-along)<=.10]
-        if len(cluster)>=3 and max(cluster)-min(cluster)>=.04:return True
+        hits.append((along,wx,wy))
+    for along,_,_ in hits:
+        cluster=[(x,y) for progress_at_hit,x,y in hits if abs(progress_at_hit-along)<=.10]
+        if len(cluster)>=3 and any(max(axis)-min(axis)>=.04 for axis in zip(*cluster)):return True
     return False
 
 
@@ -175,28 +194,46 @@ def padding_escape_clear(grid,points,extent,obstacles,zones=None,*,padding=None)
 
 
 class CargoRecovery:
+    async def wait_fall_motion_hold(self):
+        hold=getattr(self,'fall_motion_hold',None)
+        if hold is not None:
+            await hold[1].wait()
+
     async def _path_work(self, action):
         budget = getattr(self, 'path_search_budget', None)
         return await budget.run(action) if budget is not None else await action()
 
     def _path_search_failure(self, endpoint_id, error):
         budget = getattr(self, 'path_search_budget', None)
-        if budget is not None and budget.infrastructure_pending:
-            # A request that never produced a planner result is not evidence
-            # that this destination is unreachable, even with a nearby obstacle.
+        if (budget is not None and budget.infrastructure_pending
+                and error.code != 'ENDPOINT_FOOTPRINT_NOT_CLEAR'
+                and not (budget.no_path or getattr(budget, 'unavailable_result', False))):
+            # An unfinished retry must not erase a completed result for this
+            # target. Without a completed result, an infrastructure wait cannot
+            # establish a blocked path, even with a nearby obstacle.
             return StepError('PATH_SEARCH_TIMEOUT')
-        failure = self._live_route_navigation_failure(endpoint_id)
+        failure = None
+        if error.code == 'ENDPOINT_FOOTPRINT_NOT_CLEAR' and budget is not None:
+            failure = self._blocked_navigation_failure(endpoint_id, 'ENDPOINT_FOOTPRINT_NOT_CLEAR')
+            if failure is not None:
+                failure['category'] = 'PATH_UNAVAILABLE'
         if failure is None and budget is not None and budget.no_path:
             failure = self._blocked_navigation_failure(endpoint_id, 'PLANNER_NO_PATH')
             if failure is not None:
                 failure['category'] = 'PATH_UNAVAILABLE'
         if failure is None:
+            failure = self._live_route_navigation_failure(endpoint_id)
+        if failure is None:
             return StepError('PATH_SEARCH_TIMEOUT') if error.code == 'PATH_SEARCH_BUDGET_EXHAUSTED' else error
         if budget is not None:
             failure.update(pathSearchUsedSec=round(budget.used, 3),
                            selectionId=budget.selection_id, pathSearchBudgetSec=budget.limit)
-        return StepError('PATH_UNAVAILABLE', details={
-            'code': 'PATH_UNAVAILABLE', 'causeCode': error.code, 'navigationFailure': failure})
+            self.node.get_logger().warning(
+                f'GROUP_PATH_UNAVAILABLE endpoint={endpoint_id} reason={failure["obstacleReason"]} '
+                f'search_sec={budget.used:.2f} budget_sec={budget.limit:.2f}')
+        details={**(error.details if isinstance(error.details,dict) else {}),
+                 'code':'PATH_UNAVAILABLE','causeCode':error.code,'navigationFailure':failure}
+        return StepError('PATH_UNAVAILABLE',details=details)
 
     def _localization_progress(self,state,now):
         """Reset consecutive recovery attempts only after verified, sustained travel."""
@@ -222,10 +259,12 @@ class CargoRecovery:
     async def _wait_localization_recovery(self,endpoint_id,reason,seconds,attempt):
         """Pause this accepted MOVE; keep its identity/deadline and never reset AMCL."""
         if not await self.stop():raise StepError('GOAL_STOP_UNCONFIRMED')
-        started=time.monotonic();deadline=started+seconds
+        started=time.monotonic();deadline=self._localization_wait_deadline(started+seconds)
         self.navigation_localization_wait=dict(since=started,reason=reason,attempt=attempt)
         self.node.get_logger().warning('NAV_WAIT_LOCALIZATION endpoint='+endpoint_id+
             ' reason='+reason+' attempt='+str(attempt)+' wait_sec='+str(seconds))
+        stable_since=None
+        stable_seconds=self._localization_resume_stability() if getattr(self,'localization_required',False) else 0.
         try:
             while True:
                 self.hold_navigation_velocity();self._check_graph()
@@ -233,15 +272,47 @@ class CargoRecovery:
                 # Frozen map/session/profile/revision remain authoritative.
                 # A missing quality sample can recover; identity changes cannot.
                 ready=self._navigation_context(allow_localization_pause=True,state=state)
-                if (ready and state.get('map_pose',{}).get('fresh')
-                        and self.health(state).get('sensors_ready')):
-                    self.node.get_logger().info('NAV_LOCALIZATION_RECOVERED endpoint='+endpoint_id+
-                        ' elapsed_sec='+str(round(time.monotonic()-started,2)))
-                    return
+                now=time.monotonic()
+                if now>=deadline:
+                    raise self._localization_wait_error('LOCALIZATION_RECOVERY_TIMEOUT',endpoint_id,reason,state)
+                if self._localization_recovery_ready(ready,state):
+                    if stable_since is None:stable_since=now
+                    if now-stable_since>=stable_seconds:
+                        self.node.get_logger().info('NAV_LOCALIZATION_RECOVERED endpoint='+endpoint_id+
+                            ' elapsed_sec='+str(round(now-started,2)))
+                        return
+                else:stable_since=None
                 self.navigation_diagnostic(state,'WAIT_LOCALIZATION')
-                if time.monotonic()>=deadline:raise StepError('LOCALIZATION_RECOVERY_TIMEOUT')
                 await asyncio.sleep(.1)
         finally:self.navigation_localization_wait=None
+
+    def _localization_resume_stability(self):
+        seconds=getattr(self,'worker',{}).get('navigation_runtime',{}).get('localization_resume_stable_sec',.4)
+        if type(seconds) not in (int,float) or not math.isfinite(seconds) or not .2<=seconds<=2.:
+            raise StepError('INVALID_LOCALIZATION_RECOVERY_CONFIG')
+        return seconds
+
+    def _localization_wait_deadline(self,deadline):
+        move_deadline=getattr(self,'move_deadline_mono',None)
+        # Leave time to commit the fresh stationary sample and terminal receipt.
+        return deadline if move_deadline is None else min(deadline,move_deadline-2.)
+
+    def _localization_recovery_ready(self,ready,state):
+        return (ready and state.get('map_pose',{}).get('fresh') is True
+                and (not getattr(self,'localization_required',False)
+                     or (state.get('localization',{}).get('reason')=='LOCALIZED'
+                         and state.get('gate',{}).get('age_sec',math.inf)<=.6))
+                and self.health(state).get('sensors_ready') is True)
+
+    def _localization_wait_error(self,code,endpoint_id,cause,state):
+        quality=state.get('localization',{})
+        details={'code':code,'causeCode':cause,'endpointId':endpoint_id,
+            'localizationReason':quality.get('reason','LOCALIZATION_STATUS_MISSING'),
+            'mapPoseFresh':state.get('map_pose',{}).get('fresh') is True,
+            'rawMapTfFresh':getattr(self,'raw_map_tf_fresh',None)}
+        diagnostic=getattr(self,'navigation_stop_diagnostic',None)
+        if diagnostic is not None:details['navigationDiagnostic']=diagnostic(state)
+        return StepError(code,details=details)
 
     async def _retry_localization(self,action,p,endpoint_id,meta,replan=False):
         """No new BE command/ACK, step replay or hardware action during recovery."""
@@ -261,8 +332,9 @@ class CargoRecovery:
                                     'LOCALIZATION_NOT_READY','MAP_TF_NOT_READY','SENSORS_NOT_READY'):raise
                 used=getattr(self,'localization_recovery_attempts',0)
                 if used>=limit:
-                    raise StepError('LOCALIZATION_RECOVERY_EXHAUSTED',
-                                    'LOCALIZATION_RECOVERY_EXHAUSTED: '+exc.code) from exc
+                    telemetry=getattr(self,'telemetry',None)
+                    raise self._localization_wait_error(
+                        'LOCALIZATION_RECOVERY_EXHAUSTED',endpoint_id,exc.code,telemetry() if telemetry else {}) from exc
                 self.localization_recovery_attempts=used+1
                 await self._wait_localization_recovery(endpoint_id,exc.code,seconds,used+1)
                 # The previous Nav2 goal was canceled with stop confirmation.
@@ -317,8 +389,16 @@ class CargoRecovery:
         try:
             return await self._move_with_path_recovery_attempts(p,endpoint_id,meta,observed)
         except StepError as exc:
+            if 'diagnostic' in observed:
+                details=dict(exc.details) if isinstance(exc.details,dict) else {'code':exc.code}
+                details.setdefault('navigationDiagnostic',observed['diagnostic'])
+                exc.details=details
+            if (exc.code=='PATH_UNAVAILABLE' and isinstance(exc.details,dict)
+                    and 'navigationFailure' in exc.details):
+                raise
             budget=getattr(self,'path_search_budget',None)
             if (budget is not None and budget.infrastructure_pending
+                    and not (budget.no_path or getattr(budget,'unavailable_result',False))
                     and exc.code in ('PATH_UNAVAILABLE','PATH_SEARCH_BUDGET_EXHAUSTED')):
                 raise StepError('PATH_SEARCH_TIMEOUT') from exc
             # Collision prediction can abort Nav2 before the physical gate
@@ -341,7 +421,8 @@ class CargoRecovery:
     def _blocked_navigation_failure(self,endpoint_id,reason):
         """Describe an exhausted obstacle failure without relaxing any motion gate."""
         if reason not in ('NAV_GATE_BLOCKED','BRAKING_OBSTACLE','LIDAR_BRAKING_STOP',
-                          'TURN_ENVELOPE_BLOCKED','REAR_OBSTACLE','LIVE_ROUTE_OBSTACLE','PLANNER_NO_PATH'):
+                          'TURN_ENVELOPE_BLOCKED','REAR_OBSTACLE','LIVE_ROUTE_OBSTACLE','PLANNER_NO_PATH',
+                          'ENDPOINT_FOOTPRINT_NOT_CLEAR'):
             return None
         try:
             if not getattr(self,'worker',{}).get('navigation_session'):return None
@@ -382,7 +463,9 @@ class CargoRecovery:
             grid=self._cargo_saved_grid();extent=self.worker['mapping']['autonomy']['footprint']
             _,_,view,_,_=self._cargo_scan_view()
             pose=failure['pose'];origin={'x_m':pose['xM'],'y_m':pose['yM'],'yaw_rad':pose['yawRad']}
-            if live_route_blocker(grid,origin,self.cfg['endpoints'][endpoint_id],extent,view['obstacle_points']):
+            plan=getattr(self,'navigation_obstacle_route',None)
+            route=plan[1] if plan and plan[0]==endpoint_id else None
+            if live_route_blocker(grid,origin,self.cfg['endpoints'][endpoint_id],extent,view['obstacle_points'],route):
                 return failure
         except (KeyError,TypeError,ValueError,StepError,ImportError,OSError):
             pass
@@ -400,6 +483,8 @@ class CargoRecovery:
         while True:
             try:return await self._move_one(p,endpoint_id)
             except StepError as exc:
+                diagnostic=exc.details.get('navigationDiagnostic',{}) if isinstance(exc.details,dict) else {}
+                if diagnostic:observed['diagnostic']=diagnostic
                 if exc.code=='NAV_GATE_BLOCKED':
                     details=exc.details if isinstance(exc.details,dict) else {}
                     observed['reason']=details.get('obstacleReason','NAV_GATE_BLOCKED')
@@ -419,10 +504,18 @@ class CargoRecovery:
                     budget=getattr(self,'path_search_budget',None)
                     if budget is not None:
                         if not budget.recover():
+                            if failure_code in ('NAV_ABORTED','NAV_GATE_BLOCKED') and budget.remaining>0:
+                                # An exhausted motion retry may still leave time
+                                # for a stationary proof for the same group member.
+                                await self._wait_stationary()
+                                await self.wait_fall_motion_hold()
+                                await self._plan_with_cargo_recovery(p,endpoint_id,meta)
+                                raise
                             raise self._path_search_failure(endpoint_id, exc) from exc
                     elif obstacle_retries>=2:raise
                     obstacle_retries+=1
             await self._wait_stationary()
+            await self.wait_fall_motion_hold()
             state=self.telemetry()
             if not self._navigation_context(allow_localization_pause=True,state=state):
                 raise StepError('LOCALIZATION_LOST')
@@ -448,6 +541,19 @@ class CargoRecovery:
                     and not getattr(self,'cargo_escape_used',False))
             if arrival_correction:
                 await self._plan_with_cargo_recovery(p,endpoint_id,meta)
+            elif getattr(self,'path_search_budget',None) is not None:
+                # Probe the same endpoint again from the confirmed stopped pose.
+                # A completed rejection is stronger evidence than a speculative escape.
+                await self._plan_with_cargo_recovery(p,endpoint_id,meta)
+            elif (failure_code=='NAV_ABORTED' and obstacle_retries==1 and diagnostic.get('phase') in
+                    ('PREDICTED_SWEEP','PIVOT_SWEEP','PIVOT_BRAKING_SWEEP')):
+                # The controller rejected a turn, so try a newly aligned
+                # route from the stopped pose before spending a reposition.
+                try:
+                    await self._plan(p,endpoint_id,meta)
+                except StepError as error:
+                    if error.code!='PATH_UNAVAILABLE' or not escape:raise
+                    await self._plan_with_cargo_recovery(p,endpoint_id,meta,force_escape=True)
             elif failure_code=='CARGO_REVERSE_BLOCKED':
                 # The final reposition was already stopped. Retry the planned
                 # approach from the actual pose, without another escape.
@@ -490,31 +596,75 @@ class CargoRecovery:
         self.cargo_final_turn_sign=None
         _,origin=self._cargo_pose();target=self.cfg['endpoints'][endpoint_id]
         if abs(wrap(target['yaw_rad']-origin['yaw_rad']))<=.10:return
-        for distance,lateral in self._cargo_offsets():
+        options=turn_options(origin['yaw_rad'],target['yaw_rad'])
+        # Prefer the shorter turn from the stopped pose. A small checked
+        # translation can open it before we fall back to the longer sweep.
+        grid=self._local_alignment_grid()
+        offsets=self._cargo_offsets()
+        if grid is not None:
+            short_sides=[(0.,math.copysign(.04,lateral)) for distance,lateral in offsets if distance==0. and abs(lateral)==.06]
+            offsets=offsets[:1]+short_sides+offsets[1:]
+        for delta,(distance,lateral) in ((delta,offset) for delta in options for offset in offsets):
             if require_reposition and not (distance or lateral):continue
             if (distance or lateral) and getattr(self,'cargo_arrival_reposition_used',False):continue
-            for delta in turn_options(origin['yaw_rad'],target['yaw_rad']):
-                points=maneuver_points(origin,distance,target['yaw_rad'],lateral,delta)
-                if math.hypot(points[-1][0]-target['x_m'],points[-1][1]-target['y_m'])>.10:continue
-                clear,_=self._cargo_clear(origin,distance,target['yaw_rad'],lateral=lateral,turn_delta=delta)
-                if not clear:continue
-                self.cargo_final_turn_sign=math.copysign(1.,delta)
-                if distance or lateral:
-                    self.cargo_arrival_reposition_used=True
-                    self.node.get_logger().info('CARGO_FINAL_REPOSITION distance_m='+str(distance)+' lateral_m='+str(lateral))
-                    await self._cargo_reposition(distance,lateral,p)
-                    await self._wait_stationary()
-                    _,actual=self._cargo_pose()
-                    if abs(wrap(target['yaw_rad']-actual['yaw_rad']))<=.10:return
-                    # The real stopped pose can differ from the simulated escape.
-                    for actual_delta in turn_options(actual['yaw_rad'],target['yaw_rad']):
-                        clear,_=self._cargo_clear(actual,0.,target['yaw_rad'],lateral=0.,turn_delta=actual_delta)
-                        if clear:
-                            self.cargo_final_turn_sign=math.copysign(1.,actual_delta)
-                            return
-                    raise StepError('FINAL_ALIGNMENT_BLOCKED')
-                return
+            points=maneuver_points(origin,distance,target['yaw_rad'],lateral,delta)
+            if math.hypot(points[-1][0]-target['x_m'],points[-1][1]-target['y_m'])>.10:continue
+            if not self._cargo_alignment_clear(origin,distance,target['yaw_rad'],lateral,delta,grid):continue
+            self.cargo_final_turn_sign=math.copysign(1.,delta)
+            if distance or lateral:
+                self.cargo_arrival_reposition_used=True
+                self.node.get_logger().info(
+                    f'CARGO_FINAL_REPOSITION endpoint={endpoint_id} distance_m={distance:.3f} '
+                    f'lateral_m={lateral:.3f} planned_yaw_delta={delta:.4f}')
+                await self._cargo_reposition(distance,lateral,p)
+                await self._wait_stationary()
+                _,actual=self._cargo_pose()
+                if abs(wrap(target['yaw_rad']-actual['yaw_rad']))<=.10:return
+                grid=self._local_alignment_grid()
+                for actual_delta in turn_options(actual['yaw_rad'],target['yaw_rad']):
+                    if self._cargo_alignment_clear(actual,0.,target['yaw_rad'],0.,actual_delta,grid):
+                        self.cargo_final_turn_sign=math.copysign(1.,actual_delta)
+                        return
+                raise StepError('FINAL_ALIGNMENT_BLOCKED')
+            return
         raise StepError('FINAL_ALIGNMENT_BLOCKED')
+
+    def _local_alignment_grid(self):
+        msg=getattr(self,'local_alignment_costmap',None)
+        if msg is None:return None
+        from rclpy.time import Time
+        from tf2_ros import TransformException
+        from .geometry_diagnostics import planar_transform
+        age=(self.node.get_clock().now()-Time.from_msg(msg.header.stamp)).nanoseconds/1e9
+        if not 0<=age<=1. or not msg.header.frame_id:return None
+        metadata=msg.metadata
+        if (not math.isfinite(metadata.resolution) or metadata.resolution<=0
+                or not 0<metadata.size_x*metadata.size_y==len(msg.data)<=250000):return None
+        map_frame=self.cfg['ros']['map_frame']
+        x,y,yaw=0.,0.,0.
+        if msg.header.frame_id!=map_frame:
+            try:
+                x,y,yaw,normal=planar_transform(self.tf_buffer.lookup_transform(
+                    map_frame,msg.header.frame_id,Time()).transform)
+            except (TransformException,ValueError):return None
+            if normal!=1:return None
+        origin=metadata.origin.position
+        if not math.isfinite(origin.x) or not math.isfinite(origin.y):return None
+        c,s=math.cos(yaw),math.sin(yaw)
+        # Nav2's raw grid has an axis-aligned origin and separate inflated
+        # costs. Sweep the body against lethal/unknown cells only.
+        data=bytes(msg.data).translate(bytes([0])*254+b'\x64\xff')
+        return dict(width=metadata.size_x,height=metadata.size_y,resolution=metadata.resolution,
+                    origin=(x+c*origin.x-s*origin.y,y+s*origin.x+c*origin.y,yaw),data=data)
+
+    def _cargo_alignment_clear(self,origin,distance,yaw,lateral,delta,grid):
+        clear,points=self._cargo_clear(origin,distance,yaw,lateral=lateral,turn_delta=delta)
+        if not clear or grid is None:return clear
+        if maneuver_clear(grid,points,self.worker['mapping']['autonomy']['footprint'],()):
+            return True
+        if not (distance or lateral):
+            self.node.get_logger().info(f'FINAL_ALIGNMENT_LOCAL_COSTMAP_BLOCKED yaw_delta={delta:.4f}')
+        return False
 
     def _cargo_offsets(self):
         motion=self.cfg['motion']
@@ -610,6 +760,7 @@ class CargoRecovery:
 
     async def _cargo_translate(self,distance,lateral,p):
         from geometry_msgs.msg import Twist
+        await self.wait_fall_motion_hold()
         if distance>0 and not self.cfg['motion'].get('allow_reverse'):raise StepError('CARGO_REVERSE_NOT_ENABLED')
         if lateral and not (self.cfg['motion'].get('allow_strafe') and self.cfg['motion'].get('chassis_model')=='MENTORPI_M1_MECANUM'):
             raise StepError('STRAFE_NOT_ENABLED')
@@ -629,6 +780,11 @@ class CargoRecovery:
         self.clear_navigation_velocity()
         try:
             while True:
+                if getattr(self,'fall_motion_hold',None) is not None:
+                    before_hold=time.monotonic()
+                    await self.wait_fall_motion_hold()
+                    started+=time.monotonic()-before_hold
+                    last_speed=0.;last_at=time.monotonic()-.05
                 state,pose=self._cargo_pose();sample=getattr(self,'odom_pose_sample',None)
                 if sample is None or time.monotonic()-sample[1]>.5:raise StepError('STALE_ODOM')
                 dx,dy=sample[0][0]-odom_origin[0],sample[0][1]-odom_origin[1]
@@ -665,6 +821,7 @@ class CargoRecovery:
 
     async def _cargo_rotate(self,yaw,p,turn_delta=None):
         from nav2_msgs.action import Spin
+        await self.wait_fall_motion_hold()
         _,pose=self._cargo_pose();delta=wrap(yaw-pose['yaw_rad']) if turn_delta is None else turn_delta
         if abs(delta)<=.10:return
         # A disabled lease confirms command ownership, not stopped wheels.
@@ -685,6 +842,9 @@ class CargoRecovery:
             if not self.goal.accepted:raise StepError('CARGO_ESCAPE_TURN_REJECTED')
             result=self.goal.get_result_async()
             while not result.done():
+                if getattr(self,'fall_motion_hold',None) is not None:
+                    await self.wait_fall_motion_hold()
+                    if result.done():break
                 if time.monotonic()-start>goal.time_allowance.sec+2:raise StepError('CARGO_ESCAPE_TURN_TIMEOUT')
                 state,_=self._cargo_pose()
                 odom=getattr(self,'odom_pose_sample',None)
@@ -696,15 +856,19 @@ class CargoRecovery:
             status=result.result().status;self.goal=None
             if status!=4:raise StepError('CARGO_ESCAPE_TURN_BLOCKED')
         finally:
-            if not received:sent.add_done_callback(self._late_cancel)
+            if not received:self._defer_motion_cancel(sent)
             if not await self.stop():raise StepError('GOAL_STOP_UNCONFIRMED')
 
     async def _plan_with_cargo_recovery(self,p,endpoint_id,meta,force_escape=False):
+        budget=getattr(self,'path_search_budget',None)
+        if budget is not None and hasattr(budget,'begin_plan'):budget.begin_plan(endpoint_id)
         try:
             return await self._retry_localization(
                 lambda:self._path_work(lambda:self._plan_with_cargo_recovery_once(p,endpoint_id,meta,force_escape)),p,endpoint_id,meta)
         except StepError as exc:
-            if exc.code not in ('PATH_UNAVAILABLE','PATH_SEARCH_BUDGET_EXHAUSTED'):raise
+            if (exc.code not in ('PATH_UNAVAILABLE','PATH_SEARCH_BUDGET_EXHAUSTED')
+                    and not (budget is not None and exc.code=='ENDPOINT_FOOTPRINT_NOT_CLEAR')):
+                raise
             # A closed door can prevent planning before any velocity reaches the
             # motion gate. Require a real live obstacle on previously free floor
             # after all existing planning/reposition attempts have failed.
@@ -712,17 +876,18 @@ class CargoRecovery:
 
     async def _plan_with_cargo_recovery_once(self,p,endpoint_id,meta,force_escape=False):
         runtime=getattr(self,'worker',{}).get('navigation_runtime',{})
+        group_candidate=getattr(self,'path_search_budget',None) is not None or 'endpoint_group_id' in p
         extended=(runtime.get('map_yaml') and (runtime.get('full_footprint_search')
                                                or runtime.get('controller')=='HOLONOMIC_DWB')
-                  and runtime.get('geometry',{}).get('profile')=='cargo' and 'endpoint_group_id' not in p)
+                  and runtime.get('geometry',{}).get('profile')=='cargo' and not group_candidate)
         if not force_escape:
             try:
                 if (extended or runtime.get('geometry',{}).get('profile')=='bare'
-                        or 'endpoint_group_id' in p):return await self._plan(p,endpoint_id,meta)
+                        or group_candidate):return await self._plan(p,endpoint_id,meta)
                 return await self._wait_obstacle_path(p,endpoint_id,meta)
             except StepError as exc:
                 if (exc.code!='PATH_UNAVAILABLE' or runtime.get('geometry',{}).get('profile') not in ('bare','cargo')
-                        or 'endpoint_group_id' in p):raise
+                        or group_candidate):raise
         elif runtime.get('geometry',{}).get('profile') not in ('bare','cargo'):raise StepError('NAV_GATE_BLOCKED')
         if getattr(self,'cargo_escape_used',False):
             if extended and not force_escape:return await self._wait_obstacle_path(p,endpoint_id,meta,blocked=True)

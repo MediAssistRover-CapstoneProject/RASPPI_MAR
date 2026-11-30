@@ -142,8 +142,11 @@ def command_context(command,cfg,hardware,adapter,require_localization=True,state
     local=(adapter.telemetry() if state is None else state).get('localization',{})
     age=local.get('age_sec')
     ready=(local.get('ready') is True and type(age) in (int,float) and math.isfinite(age) and 0<=age<=1.25)
-    if require_localization and not ready:raise StepError('LOCALIZATION_NOT_READY')
-    if local.get('initialization_revision')!=received.get('initialization_revision'):raise StepError('LOCALIZATION_REVISION_CHANGED')
     deployed=getattr(adapter,'navigation_profile_hash',None)
     if deployed is None or received.get('profile_hash')!=deployed:raise StepError('NAVIGATION_PROFILE_NOT_SYNCED')
+    revision=local.get('initialization_revision')
+    if revision not in (None,0) and revision!=received.get('initialization_revision'):
+        raise StepError('LOCALIZATION_REVISION_CHANGED')
+    ready=ready and type(revision) is int and revision>0 and revision==received.get('initialization_revision')
+    if require_localization and not ready:raise StepError('LOCALIZATION_NOT_READY')
     return ready

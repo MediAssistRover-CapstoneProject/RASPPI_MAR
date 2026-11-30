@@ -1,4 +1,4 @@
-"""Select rigid cargo bounds for a saved-map runtime; keep mapping geometry intact."""
+"""Select rigid cargo bounds from the measured bare footprint for one run."""
 import copy
 import math
 from .contracts import StepError
@@ -32,8 +32,8 @@ def session_geometry(cfg, hardware, selected=None):
     Cargo is fixed, centred laterally, and measured from the bare robot's rear
     edge. A bounding rectangle includes its narrower rear box conservatively.
     """
-    if cfg.get('navigation_session') or cfg.get('navigation_runtime', {}).get('geometry'):
-        raise StepError('USE_BASE_GEOMETRY_CONFIG', 'Do not extend an already generated navigation runtime')
+    if cfg.get('mapping_geometry') or cfg.get('navigation_session') or cfg.get('navigation_runtime', {}).get('geometry'):
+        raise StepError('USE_BASE_GEOMETRY_CONFIG', 'Do not extend an already generated robot runtime')
     settings = configuration(cfg)
     selected = settings['default_profile'] if selected is None else selected
     if selected not in ('bare', 'cargo'):

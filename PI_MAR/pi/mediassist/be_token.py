@@ -17,10 +17,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def write_private(path,text):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+    ownership=None
+    if os.name=='posix' and os.geteuid()==0:
+        # A root maintenance refresh must keep the runtime user's private file
+        # readable after replacing its inode. New files inherit the directory owner.
+        try:owner=path.stat()
+        except FileNotFoundError:owner=path.parent.stat()
+        ownership=(owner.st_uid,owner.st_gid)
     temporary=path.with_name(path.name+'.'+uuid.uuid4().hex+'.new')
     try:
         fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
         with os.fdopen(fd,'w',encoding='utf-8') as stream:
+            if ownership is not None:os.fchown(stream.fileno(),*ownership)
             stream.write(text.rstrip()+'\n');stream.flush();os.fsync(stream.fileno())
         os.replace(temporary,path);path.chmod(0o600)
     finally:temporary.unlink(missing_ok=True)
@@ -59,7 +67,11 @@ def request_device_token(base_url,ca_file,robot_code,secret,robot_id,timeout=15)
 
 def upload_token(cfg,robot_id,force=False):
     path=Path(cfg['upload_token_file'])
-    token=path.read_text(encoding='utf-8').strip() if path.is_file() else ''
+    try:token=path.read_text(encoding='utf-8').strip()
+    except FileNotFoundError:token=''
+    except PermissionError:
+        raise StepError('BE_TOKEN_FILE_PERMISSION_DENIED',
+            f'Cannot read BE token cache {path}; restore private file ownership to the robot runtime user') from None
     remaining=remaining_seconds(token)
     secret_file=cfg.get('device_secret_file')
     if secret_file and (force or not token or remaining is None or remaining<90):

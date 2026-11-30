@@ -98,8 +98,14 @@ def prepare(config,session_id=None,arrival_mode='POSITION_THEN_SPIN',load_profil
         footprint_planner=True,forward_only=not holonomic,preserve_path_on_replan=True,geometry=geometry,
         full_footprint_search=not holonomic and (mecanum or geometry['profile']=='cargo'))
     runtime['navigation_runtime'].update(native_turn_checked=not holonomic and mecanum)
+    planner=params['planner_server']['ros__parameters']['GridBased']
+    runtime['navigation_runtime']['planner_respects_goal_heading']=planner.get('respect_goal_heading',True)
     runtime['navigation_runtime'].update(obstacle_wait_sec=15.,obstacle_retry_interval_sec=1.)
-    runtime['navigation_runtime'].update(localization_wait_sec=30.,localization_retry_count=2)
+    local_policy=cfg.get('navigation_runtime',{})
+    runtime['navigation_runtime'].update(
+        localization_wait_sec=local_policy.get('localization_wait_sec',30.),
+        localization_retry_count=local_policy.get('localization_retry_count',2),
+        localization_resume_stable_sec=local_policy.get('localization_resume_stable_sec',.4))
     status_root=Path('/dev/shm')/('mar-localization-'+str(os.getuid()))
     if status_root.is_symlink() or (status_root.exists() and (not status_root.is_dir() or status_root.stat().st_uid!=os.getuid())):
         raise RuntimeError('LOCALIZATION_RAM_OWNER_MISMATCH')
@@ -131,6 +137,20 @@ def main():
     a=p.parse_args()
     if a.patrol_fall is not None and a.fall_monitor is not None:
         p.error('Choose either --patrol-fall or --fall-monitor')
+    if sys.platform != 'linux':
+        p.error('Run inside the MentorPi container')
+    import fcntl
+    state_dir=ROOT/'pi/state/stack'
+    state_dir.mkdir(parents=True,exist_ok=True)
+    with (state_dir/'navigation-launch.lock').open('a') as launch_lock:
+        try:
+            fcntl.flock(launch_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit('NAVIGATION_LAUNCH_IN_PROGRESS: wait for the existing navigation launcher') from None
+        return run_session(a)
+
+
+def run_session(a):
     with stopped_configuration(a.config):root,client,descriptor=prepare(a.config,a.session_id,a.arrival_mode,a.load_profile,a.voice_chat,a.patrol_fall,a.fall_monitor,a.travel_policy,a.restricted_monitor)
     print('NAVIGATION_SESSION:',descriptor['sessionId'],'MAP:',descriptor['mapId'])
     print('Base configuration preserved. Waiting for initial pose/global localization from the map UI; no goal sent.')

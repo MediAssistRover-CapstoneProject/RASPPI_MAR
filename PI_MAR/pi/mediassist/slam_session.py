@@ -76,7 +76,7 @@ def main():
         from ament_index_python.packages import get_package_share_directory
         source=Path(get_package_share_directory('slam'))/'config/slam.yaml'
     params=engine_parameters(yaml.safe_load(source.read_text()),mapping,hardware['ros'])
-    folder=Path(args.config).resolve().parent.parent/'state/stack'
+    folder=Path(cfg.get('stack_state_dir', Path(args.config).resolve().parent.parent/'state/stack'))
     folder.mkdir(parents=True,exist_ok=True)
     params_path=folder/'slam-session.yaml'
     params_path.write_text(yaml.safe_dump(params),encoding='utf-8')
