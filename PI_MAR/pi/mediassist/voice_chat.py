@@ -28,7 +28,7 @@ from .speech import SpeechPlayer,audio_device,playback_volume
 from .store import utcnow
 from .voice_capture import recording_cue
 from .voice_client import MAX_WAV, VoiceClient, VoiceHTTPS
-from .voice_actions import VoiceActions,words
+from .voice_actions import ASK_MORE_REPLY, VoiceActions, changes_destination, refuses_navigation, words
 
 INTRO='Xin chào, bạn cần MAR giúp gì không?'
 GOODBYE='Phiên trò chuyện đã kết thúc. Khi cần hỗ trợ, hãy gọi MAR.'
@@ -38,7 +38,9 @@ _PROFILE_CURRENT=object()
 
 def goodbye(text):
     return words(text) in ('tam biet','ket thuc','ket thuc hoi thoai','dung tro chuyen',
-        'khong can nua','thoi khong can nua','goodbye','bye','end conversation','stop chatting','no thank you')
+        'ket thuc giup toi','thoi ket thuc giup toi','khong can nua','thoi khong can nua',
+        'khong toi khong can giup them nua','toi khong can giup them nua',
+        'goodbye','bye','end conversation','stop chatting','no thank you')
 
 
 def staff_voice_result(staff_result,text,recheck_question=None,spoken=None):
@@ -790,7 +792,8 @@ async def _conversation(worker,config_path,start_now=True,once=True,max_turns=10
                         writer.record(text,reply,result,received,'EXECUTED',None)
                         turns.extend([dict(role='user',content=text[:1000]),dict(role='assistant',content=reply)])
                         continue
-                staff_navigation_pending=bool(actions.pending and actions.pending.get('staff_navigation'))
+                old_endpoint=(actions.pending['body']['endpointId']
+                              if actions.pending is not None and changes_destination(text) else None)
                 handled=None if ending else await actions.consume(text,speak)
                 if ending:
                     actions.pending=None;reply=GOODBYE
@@ -799,9 +802,7 @@ async def _conversation(worker,config_path,start_now=True,once=True,max_turns=10
                     reply,request_id=handled
                     dispatched=bool(request_id)
                     result=dict(intent='ESCORT_CONFIRMATION',confidence=1.,sources=[],end_session=bool(request_id))
-                    if staff_navigation_pending and not request_id and actions.pending is None and plain in (
-                            'huy','huy dan duong','khong','khong dong y','khong xac nhan',
-                            'cancel','cancel navigation','no','do not proceed'):
+                    if reply==ASK_MORE_REPLY:
                         awaiting_more_help=True
                 else:
                     result=await asyncio.to_thread(ai.ask,sid,text,turns,candidates,hospital_information_id)
@@ -823,10 +824,18 @@ async def _conversation(worker,config_path,start_now=True,once=True,max_turns=10
                                 spoken=await phrase_staff(text,staff_result,turns)
                                 result=staff_voice_result(staff_result,text,recheck,spoken)
                     reply=result['speech_text']
-                    if result.get('action'):
+                    action=result.get('action')
+                    if action and action.get('kind') in ('NAVIGATE','ESCORT') and refuses_navigation(text):
+                        reply=ASK_MORE_REPLY
+                        result=dict(result,action=None,speech_text=reply)
+                        awaiting_more_help=True
+                    elif action:
                         if result.get('answer_mode') in ('vector_store','generated','answer_cache'):
                             await speak(reply)
-                        reply=await asyncio.to_thread(actions.prepare,result['action'],sid)
+                        if old_endpoint is not None:
+                            reply=await asyncio.to_thread(actions.prepare,action,sid,replaces_endpoint_id=old_endpoint)
+                        else:
+                            reply=await asyncio.to_thread(actions.prepare,action,sid)
                 answer_done=time.monotonic()
                 if not dispatched:
                     await speak(reply)

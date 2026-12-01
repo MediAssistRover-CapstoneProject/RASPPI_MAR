@@ -14,7 +14,9 @@ from .contracts import StepError
 from .navigation_session import validate_descriptor
 
 
-INVITATION = 'Mời bạn di chuyển theo tôi.'
+LEGACY_HANDOFF = 'Tôi sẽ gửi yêu cầu dẫn đường. Bạn hãy chờ robot bắt đầu rồi đi theo nhé.'
+REQUEST_ACCEPTED = 'Đã nhận yêu cầu dẫn đường.'
+ASK_MORE_REPLY = 'Được ạ. Bạn có cần tôi giúp gì thêm không?'
 READINESS_ERRORS=frozenset({'VOICE_NAVIGATION_SESSION_NOT_READY','NAVIGATION_SESSION_NOT_LOCALIZED'})
 SESSION_ERRORS=frozenset({'NAVIGATION_SESSION_CLOSED_OR_CHANGED','NAVIGATION_SESSION_CLOSED_OR_EXPIRED',
     'NAVIGATION_SESSION_CLOSED_OR_INVALID','NAVIGATION_SESSION_MAP_OR_ID_MISMATCH','NAVIGATION_SESSION_PROCESS_CHANGED'})
@@ -31,6 +33,36 @@ def words(text):
     text=unicodedata.normalize('NFD',text.casefold().replace('đ','d'))
     return ' '.join(''.join(c if c.isalnum() or c.isspace() else ' ' for c in text
                             if unicodedata.category(c)!='Mn').split())
+
+
+CHANGE_DESTINATION = re.compile(
+    r'^(?:(?:a|da|vang|u|uh|thoi|co|khong|toi|minh|ban) )*'
+    r'(?:doi|chuyen)(?: (?:diem den|diem|dia diem|phong|dich))?(?: (?:sang|qua|thanh|toi|den)\b|$)'
+)
+REFUSE_DESTINATION = re.compile(
+    r'^(?:(?:a|da|vang|thoi|toi|minh|em|khong) )*(?:'
+    r'khong (?:dong y|xac nhan|can(?: .*)? (?:di|dan|dua)|muon(?: .*)? (?:dan|dua|di)|di dau)\b|'
+    r'(?:huy|bo)(?: (?:yeu cau|de xuat))? (?:dan duong|diem den)\b)'
+    r'|\bdung (?:dan|dua|chay|di chuyen|dan duong)\b'
+)
+SHORT_REFUSALS = frozenset({'huy', 'khong', 'cancel', 'cancel navigation', 'no', 'do not proceed'})
+SHORT_CONFIRMATIONS = frozenset({'co', 'xac nhan', 'dong y', 'dong y dan duong', 'xac nhan dan duong',
+                                 'vang', 'da', 'dung roi', 'ok', 'okay', 'confirm', 'yes', 'yes confirm',
+                                 'go ahead', 'proceed'})
+NATURAL_CONFIRMATION = re.compile(
+    r'(?:(?:co|vang|da(?: duoc| vang| dong y)?|u|uh|dong y|duoc|ok|okay|xac nhan|dung roi) )?'
+    r'(?:(?:dan|dua) (?:toi|minh|em) (?:(?:toi|den|qua|sang) do|di)|di thoi)(?: (?:nhe|voi|a))*'
+)
+CONFIRM_NEW_DESTINATION = re.compile(r'(?:co|u|uh|da|vang|duoc|dong y|ok|xac nhan) diem moi(?: (?:nhe|a))?')
+
+
+def changes_destination(text):
+    return bool(CHANGE_DESTINATION.search(words(text)))
+
+
+def refuses_navigation(text):
+    command = words(text)
+    return command in SHORT_REFUSALS or bool(REFUSE_DESTINATION.search(command))
 
 
 class VoiceActions:
@@ -61,7 +93,7 @@ class VoiceActions:
         try:return self.catalog()
         except (StepError,OSError):return {}
 
-    def prepare(self,action,interaction_id):
+    def prepare(self,action,interaction_id,*,replaces_endpoint_id=None):
         self.pending=None
         if not self.enabled:
             return 'Tôi đang ở chế độ thử hội thoại. Chức năng dẫn đường bằng giọng nói chưa được bật.'
@@ -94,6 +126,8 @@ class VoiceActions:
             labels=', '.join(str(p.get('endpointCode')) for p in catalog['endpoints'][:10])
             return ('Tôi chưa xác định được một điểm đến duy nhất. Các điểm trên map là '+labels+'. Bạn hãy nói rõ điểm cần tới.')[:500]
         point=endpoints[0]
+        if point['endpointId']==replaces_endpoint_id:
+            return 'Tôi chưa xác định được điểm đến mới. Bạn vui lòng nói rõ điểm mới cần tới.'
         destination=point.get('spokenLabel') or point.get('roomName')
         if not destination:
             name=(point.get('endpointName') or point['endpointCode']).strip()
@@ -102,6 +136,7 @@ class VoiceActions:
                   maxSpeedMps=self.speed,voiceInteractionId=interaction_id)
         self.pending=dict(body=body,key=str(uuid.uuid4()),expires=time.monotonic()+60,
                           context=session_context(session),invited=False,
+                          replaces_destination=replaces_endpoint_id is not None,
                           staff_navigation=action.get('staff_navigation') is True,
                           staff_question=action.get('staff_question'))
         if action.get('staff_navigation') is True:
@@ -112,19 +147,24 @@ class VoiceActions:
         """Return None for a normal query; otherwise (spoken reply, request ID)."""
         if self.pending is None:return None
         pending=self.pending
+        # Forward explicit destination changes with the old proposal already revoked.
+        if changes_destination(text) and not refuses_navigation(text):
+            self.pending=None
+            return None
+        if refuses_navigation(text):
+            self.pending=None
+            if pending.get('staff_navigation'):
+                return ASK_MORE_REPLY,None
+            return 'Đã hủy yêu cầu dẫn đường. Tôi chưa tạo nhiệm vụ di chuyển.',None
         if time.monotonic()>pending['expires']:
             self.pending=None
             return 'Yêu cầu xác nhận đã hết hạn. Bạn hãy nói lại điểm đến nếu vẫn cần dẫn đường.',None
         command=words(text)
-        if command in ('huy','huy dan duong','khong','khong dong y','khong xac nhan','cancel','cancel navigation','no','do not proceed'):
+        confirmation = (command in SHORT_CONFIRMATIONS or NATURAL_CONFIRMATION.fullmatch(command)
+                        or (pending['replaces_destination'] and CONFIRM_NEW_DESTINATION.fullmatch(command)))
+        # A new or unclear turn cannot leave the previous target ready for a later yes.
+        if not confirmation:
             self.pending=None
-            if pending.get('staff_navigation'):
-                return 'Được ạ. Bạn có cần tôi giúp gì thêm không?',None
-            return 'Đã hủy yêu cầu dẫn đường. Tôi chưa tạo nhiệm vụ di chuyển.',None
-        if command=='co' and not pending.get('staff_navigation'):
-            return None
-        if command not in ('co','xac nhan','dong y','dong y dan duong','xac nhan dan duong',
-                           'vang','da','dung roi','ok','okay','confirm','yes','yes confirm','go ahead','proceed'):
             return None
         if self.marker.exists():
             self.pending=None
@@ -191,9 +231,9 @@ class VoiceActions:
                     pending['dispatch_body']['workflowOwnsInvite']=pending['workflow_owns_invite']
             body=pending['dispatch_body'];workflow_owns_invite=pending['workflow_owns_invite']
             if not workflow_owns_invite and not pending['invited']:
-                await invite(INVITATION);pending['invited']=True
+                await invite(LEGACY_HANDOFF);pending['invited']=True
                 # Legacy TTS can outlast readiness polling. Recheck the same
-                # context after playback without repeating its invitation.
+                # context after playback without repeating the handoff message.
                 deadline=min(pending['expires'],time.monotonic()+self.ready_timeout)
                 continue
             remaining=pending['expires']-time.monotonic()
@@ -236,4 +276,4 @@ class VoiceActions:
             uuid.UUID(request_id)
             self.marker.unlink(missing_ok=True)
             print('VOICE_NAVIGATION_REQUEST',request_id,'JOBS',','.join(j['jobId'] for j in response.get('jobs',[]) if j.get('jobId')),flush=True)
-            return 'Đã nhận yêu cầu dẫn đường.' if workflow_owns_invite else INVITATION,request_id
+            return REQUEST_ACCEPTED,request_id

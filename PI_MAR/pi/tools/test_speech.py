@@ -311,6 +311,9 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_goodbye_ends_once_without_calling_rag_or_dispatching(self):
         from mediassist.voice_chat import conversation,INTRO,GOODBYE,goodbye
         self.assertTrue(goodbye('Không cần nữa.'));self.assertTrue(goodbye('Goodbye!'))
+        self.assertTrue(goodbye('Thôi, kết thúc giúp tôi.'))
+        self.assertTrue(goodbye('Không, tôi không cần giúp thêm nữa.'))
+        self.assertFalse(goodbye('Dừng dẫn đường giúp tôi.'))
         self.assertFalse(goodbye('Từ tạm biệt nghĩa là gì?'))
         ai=N(config={'stt_language':'auto'},marker=Path('unused'),request=Mock(return_value={'state':'READY'}),ask=Mock())
         be=N(transcribe=Mock(return_value='Không cần nữa.'));history=Mock();history.start.return_value='session'
@@ -426,6 +429,29 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Bạn có muốn tôi dẫn đến đó không?',say.await_args_list[1].args[1])
         self.assertIn('Dạ, nhân viên Thanh đang trực',say.await_args_list[1].args[1])
 
+    async def test_conversation_discards_navigation_action_contradicting_user_refusal(self):
+        from mediassist.voice_chat import ASK_MORE_REPLY, conversation
+        action=dict(kind='NAVIGATE',endpoint_id='44444444-4444-4444-8444-444444444444',
+                    destination_label='Phòng điều dưỡng')
+        ai=N(config={'stt_language':'auto'},marker=Path('unused'),
+             request=Mock(return_value={'state':'READY'}),
+             ask=Mock(return_value=dict(speech_text='Bạn có muốn tôi dẫn đến đó không?',
+                                       action=action,end_session=False)))
+        history=Mock();history.start.return_value='session'
+        actions=Mock();actions.pending=None;actions.consume=AsyncMock(return_value=None)
+        with patch('mediassist.voice_chat.VoiceActions',return_value=actions),\
+             patch('mediassist.voice_chat.History',return_value=history),\
+             patch('mediassist.voice_chat.SpeechPlayer'),\
+             patch('mediassist.voice_chat.listen',new=AsyncMock(return_value=b'pcm')),\
+             patch('mediassist.voice_chat.transcribe',new=AsyncMock(
+                 return_value='Tôi không muốn bạn dẫn đến phòng của nhân viên Thanh.')),\
+             patch('mediassist.voice_chat.say',new=AsyncMock()) as say:
+            self.assertFalse(await conversation({'speech':{}},'unused',max_turns=1,
+                initial_catalog={'endpoints':[]},log_transcripts=False,ai_client=ai,be_client=Mock()))
+        ai.ask.assert_called_once()
+        actions.prepare.assert_not_called()
+        self.assertEqual(say.await_args_list[1].args[1],ASK_MORE_REPLY)
+
 class VoiceNavigationConfirmationTests(unittest.IsolatedAsyncioTestCase):
     def catalog(self,state='READY',revision=1):
         return dict(robotAvailable=True,workflowPrepared=True,workflowOwnsInvite=False,
@@ -470,6 +496,82 @@ class VoiceNavigationConfirmationTests(unittest.IsolatedAsyncioTestCase):
             reply,request=await actions.consume('có',AsyncMock())
             self.assertEqual(request,'55555555-5555-4555-8555-555555555555')
             self.assertEqual(be.request.call_count,1)
+
+    async def test_natural_decline_revokes_pending_and_natural_confirmation_dispatches_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            actions,be=self.actions(folder)
+            catalog=self.catalog();catalog['workflowOwnsInvite']=True
+            actions.catalog.return_value=catalog
+            endpoint=catalog['endpoints'][0]['endpointId']
+            action=dict(kind='NAVIGATE',endpoint_id=endpoint,destination_label='Phòng điều dưỡng',
+                        staff_navigation=True,staff_question='Dẫn tôi đến phòng của nhân viên Thanh',
+                        confirmation_prompt='Bạn có muốn tôi dẫn đến Phòng điều dưỡng không?')
+            be.staff_question.return_value=dict(code='STAFF_NAVIGATION_READY',endpointId=endpoint)
+            receipt='55555555-5555-4555-8555-555555555555'
+            be.request.return_value=200,{},json.dumps({'serviceRequestId':receipt})
+            invite=AsyncMock()
+            actions.prepare(action,'interaction')
+            reply,request=await actions.consume('Không, tôi không cần đi đâu cả.',invite)
+            self.assertIn('Bạn có cần tôi giúp',reply)
+            self.assertIsNone(request)
+            self.assertIsNone(actions.pending)
+            self.assertIsNone(await actions.consume('xác nhận',invite))
+            be.request.assert_not_called()
+
+            actions.prepare(action,'interaction')
+            reply,request=await actions.consume('Có, dẫn tôi tới đó.',invite)
+            self.assertEqual((reply,request),('Đã nhận yêu cầu dẫn đường.',receipt))
+            self.assertIsNone(await actions.consume('Có, dẫn tôi tới đó.',invite))
+            be.staff_question.assert_called_once_with(action['staff_question'])
+            be.request.assert_called_once()
+            invite.assert_not_awaited()
+
+    async def test_destination_change_requires_distinct_new_point_and_fresh_confirmation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            actions,be=self.actions(folder)
+            catalog=self.catalog()
+            old_endpoint=catalog['endpoints'][0]['endpointId']
+            new_endpoint='66666666-6666-4666-8666-666666666666'
+            catalog['workflowOwnsInvite']=True
+            catalog['endpoints'].append(dict(endpointId=new_endpoint,mapId=catalog['navigationSession']['mapId'],
+                                             endpointCode='WC',endpointName='Nhà vệ sinh'))
+            actions.catalog.return_value=catalog
+            old_action=dict(kind='NAVIGATE',endpoint_id=old_endpoint,destination_label='A')
+            new_action=dict(kind='NAVIGATE',endpoint_id=new_endpoint,destination_label='Nhà vệ sinh')
+            invite=AsyncMock()
+            actions.prepare(old_action,'interaction')
+            self.assertIsNone(await actions.consume('Ừ, điểm mới nhé.',invite))
+            be.request.assert_not_called()
+
+            actions.prepare(old_action,'interaction')
+            old_key=actions.pending['key']
+            self.assertIsNone(await actions.consume('À thôi, đổi sang nhà vệ sinh.',invite))
+            self.assertIsNone(actions.pending)
+            self.assertIsNone(await actions.consume('xác nhận',invite))
+            self.assertIn('chưa xác định được điểm đến mới',actions.prepare(old_action,'interaction',
+                                                                           replaces_endpoint_id=old_endpoint))
+            self.assertIsNone(actions.pending)
+            self.assertIn('Nhà vệ sinh',actions.prepare(new_action,'interaction',replaces_endpoint_id=old_endpoint))
+            self.assertNotEqual(actions.pending['key'],old_key)
+            be.request.assert_not_called()
+
+            receipt='55555555-5555-4555-8555-555555555555'
+            be.request.return_value=200,{},json.dumps({'serviceRequestId':receipt})
+            self.assertEqual((await actions.consume('Ừ, điểm mới nhé.',invite))[1],receipt)
+            be.request.assert_called_once()
+            self.assertEqual(json.loads(be.request.call_args.args[1])['endpointId'],new_endpoint)
+
+    async def test_ambiguous_consent_does_not_confirm_or_leave_pending(self):
+        with tempfile.TemporaryDirectory() as folder:
+            actions,be=self.actions(folder)
+            for text in ('Có, dẫn tôi tới nhà vệ sinh.', 'Có lẽ nhưng tôi chưa chắc.',
+                         'Từ xác nhận có nghĩa gì?', 'Có, bạn hãy đừng chạy nhé.'):
+                with self.subTest(text=text):
+                    actions.prepare({'kind':'NAVIGATE','destination_label':'A'},'interaction')
+                    _,request=(await actions.consume(text,AsyncMock())) or ('',None)
+                    self.assertIsNone(request)
+                    self.assertIsNone(actions.pending)
+            be.request.assert_not_called()
 
     async def test_same_initialized_session_survives_readiness_gap_and_post_race_once(self):
         with tempfile.TemporaryDirectory() as folder:
