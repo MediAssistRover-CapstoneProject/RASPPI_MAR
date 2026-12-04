@@ -22,7 +22,7 @@ def configuration(raw):
     bounds['min_particle_support']=(.7,1)
     bounds['tracking_quality_grace_sec']=(0.,2.)
     bounds['tracking_max_pose_age_sec']=(.8,10.)
-    bounds['tracking_min_scan_match']=(.5,1.)
+    bounds['tracking_min_scan_match']=(.4,1.)
     bounds['tracking_recovery_sec']=(2.,30.)
     bounds['stationary_recovery_sec']=(10.,120.)
     for key,(lo,hi) in bounds.items():

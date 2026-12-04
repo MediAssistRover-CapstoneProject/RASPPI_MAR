@@ -194,26 +194,31 @@ def plan(snapshot,pose,cfg):
     best=None;frontier_anchor=None
     # Prefer large frontiers, but never declare completion when some are blocked.
     for group in sorted(clusters,key=lambda g:(-len(g),min(g)))[:32]:
-        q=deque(sorted(group));source={i:i for i in group};depth=0;candidates=[];headings={}
+        q=deque(sorted(group));source={i:i for i in group};depth=0
+        goal=None;heading=None
         # Frontier search uses four-neighbour (Manhattan) steps while inflation
         # uses Euclidean distance, so a diagonal stand-off needs up to sqrt(2) more steps.
-        while q and depth<=math.ceil(padding*math.sqrt(2))+3+(math.ceil(.25/cell) if nav2 else 0) and not candidates:
-            for _ in range(len(q)):
-                i=q.popleft()
-                if i in parents:
-                    excluded=cfg.get('_excluded_goals',[])
-                    ux=(i%w+.5)*cell;uy=(i//w+.5)*cell;wx=origin[0]+c*ux-s*uy;wy=origin[1]+s*ux+c*uy
-                    # Failed Nav2 goals often reappear one or two grid cells
-                    # away. Exclude the whole local goal cluster, not one cell.
-                    if not excluded_goal(wx,wy,excluded):
-                        yaw=frontier_heading(i,source[i])
-                        if yaw is not None:
-                            candidates.append(i);headings[i]=yaw;continue
+        max_depth=math.ceil(padding*math.sqrt(2))+3+(math.ceil(.25/cell) if nav2 else 0)
+        excluded=cfg.get('_excluded_goals',[])
+        while q and depth<=max_depth:
+            layer=list(q)
+            q.clear()
+            # The first eligible cell in cost order is the same winner as the
+            # minimum of all valid cells at this depth. Stop testing footprints
+            # once that winner is known.
+            for i in sorted((i for i in layer if i in parents),key=lambda i:(cost[i],i)):
+                ux=(i%w+.5)*cell;uy=(i//w+.5)*cell
+                wx=origin[0]+c*ux-s*uy;wy=origin[1]+s*ux+c*uy
+                if excluded_goal(wx,wy,excluded):continue
+                yaw=frontier_heading(i,source[i])
+                if yaw is not None:
+                    goal=i;heading=yaw;break
+            if goal is not None:break
+            for i in layer:
                 for j in neighbors(i,w,h):
                     if cells[j]==0 and j not in source:source[j]=source[i];q.append(j)
             depth+=1
-        if candidates:
-            goal=min(candidates,key=lambda i:(cost[i],i))
+        if goal is not None:
             # The source cell can move along the same frontier on every scan.
             # Remember a representative of the cluster, not just the last pose.
             mean_x=sum(i%w for i in group)/len(group)
@@ -221,7 +226,7 @@ def plan(snapshot,pose,cfg):
             anchor=world(min(group,key=lambda i:((i%w-mean_x)**2+(i//w-mean_y)**2,i)))
             repeats=sum(math.hypot(anchor[0]-x,anchor[1]-y)<.45 for x,y in cfg.get('_recent_frontiers',()))
             score=cost[goal]*cell-.05*min(len(group),20)+min(3.,1.2*repeats)
-            if best is None or score<best[0]:best=(score,goal,source[goal],headings[goal]);frontier_anchor=anchor
+            if best is None or score<best[0]:best=(score,goal,source[goal],heading);frontier_anchor=anchor
     # White means observed free, not that the robot entered that room. A
     # 360-degree scan can reveal an entire room from its doorway, so visit
     # reachable interior viewpoints even while other frontiers remain.
@@ -357,6 +362,7 @@ class FrontierWorker:
     def __init__(self,cfg):
         self.cfg=cfg;self.run=None;self.task=None;self.tracker=Tracker(cfg)
         self.submitted_at=self.observed_at=0.;self.pending_revision=None
+        self.observed_revision=None
         self.hold_at=None;self.hold_signature=None
         self.excluded=[];self.replan=False
         self.visited=[];self.recent_frontiers=[]
@@ -365,6 +371,7 @@ class FrontierWorker:
         if self.task:self.task.cancel()
         self.run=run;self.task=None;self.tracker=Tracker(self.cfg)
         self.submitted_at=self.observed_at=0.
+        self.observed_revision=None
         self.hold_at=None;self.hold_signature=None
         self.excluded=[];self.replan=False
         self.visited=[];self.recent_frontiers=[]
@@ -398,12 +405,19 @@ class FrontierWorker:
         if not self.visited or math.hypot(point[0]-self.visited[-1][0],point[1]-self.visited[-1][1])>=.15:
             self.visited.append(point);self.visited=self.visited[-4096:]
         if self.task and self.task.done():
-            try:result=self.task.result()
+            finished=self.task
+            self.task=None
+            try:result=finished.result()
             except Exception:
-                self.task=None;return None,'EXPLORATION_PLAN_FAILED'
-            self.task=None;self.observed_at=now
-            if now-self.submitted_at>3.:return None,'EXPLORATION_PLAN_TIMEOUT'
-            if not self.replan:self.tracker.observe(result,now,self.pending_revision,elapsed,travel)
+                if not self.replan:return None,'EXPLORATION_PLAN_FAILED'
+            else:
+                # Polling pauses during room exit. A superseded plan's age
+                # includes that pause and cannot time out the next plan.
+                if not self.replan:
+                    if now-self.submitted_at>3.:return None,'EXPLORATION_PLAN_TIMEOUT'
+                    self.observed_at=now
+                    self.observed_revision=self.pending_revision
+                    self.tracker.observe(result,now,self.pending_revision,elapsed,travel)
         if self.task and now-self.submitted_at>3.:return None,'EXPLORATION_PLAN_TIMEOUT'
         if self.task is None and (self.replan or self.tracker.result is None or now-self.submitted_at>=1.):
             self.replan=False

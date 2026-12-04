@@ -105,13 +105,61 @@ class AutonomyTests(unittest.TestCase):
         self.assertFalse(self.auto.status(.3)['coverage_complete'])
 
     def test_time_limit_sensor_gate_pose_and_connection_failures_stop(self):
-        for args,reason in [({'age':1.},'LIDAR_STALE'),({'pose':None},'MAPPING_POSE_NOT_READY'),
+        for args,reason in [({'age':1.},'LIDAR_STALE'),
                             ({'allowed':False},'NOT_READY'),({'gate':{'reason':'SIDE_OBSTACLE'}},'GATE_SIDE_OBSTACLE'),
                             ({'gate':[]},'GATE_INVALID_STATUS'),({'pose':{**POSE,'x_m':2}},'MAP_POSE_JUMP')]:
             self.setUp();self.start();self.assertEqual(self.current(.1,**args),(0.,0.));self.assertEqual(self.auto.reason,reason)
+
+    def test_frontier_coverage_dip_waits_for_three_distinct_good_scans_and_clear_gate(self):
+        self.auto.cfg.update(exploration_mode='frontier',frontier_controller='nav2')
+        self.start()
+        incomplete={'valid':False,'reason':'LIDAR_COVERAGE_NOT_READY','scan_stamp_ns':10}
+        gate={'reason':'BRAKING_SCAN_NOT_READY'}
+        self.assertEqual(self.current(.1,view=incomplete,gate=gate),(0.,0.))
+        self.assertEqual(self.auto.reason,'WAITING_FOR_LIDAR_COVERAGE')
+        for now,stamp in ((.2,11),(.25,11),(.3,12),(.4,13)):
+            self.assertEqual(self.current(now,view={**CLEAR,'scan_stamp_ns':stamp},gate=gate),(0.,0.))
+        self.assertGreater(self.current(.45,view={**CLEAR,'scan_stamp_ns':13},gate={'reason':'NO_LEASE'})[0],0.)
+        self.assertIsNone(self.auto.scan_hold_at)
+
+    def test_frontier_coverage_hold_does_not_relax_hard_stop_conditions(self):
+        incomplete={'valid':False,'reason':'LIDAR_COVERAGE_NOT_READY','scan_stamp_ns':10}
+        for changes,time_after,reason in (({'view':incomplete},.72,'LIDAR_COVERAGE_NOT_READY'),
+                ({'age':.41},.3,'LIDAR_STALE'),({'gate':{'reason':'SOS_MEDIA_HOLD'}},.3,'GATE_SOS_MEDIA_HOLD'),
+                ({'view':{**CLEAR,'nearest_lidar_m':.03}},.3,'LIDAR_OBSTACLE_WITHIN_10CM'),
+                ({},.95,'CONTROL_LEASE_EXPIRED')):
+            with self.subTest(reason=reason):
+                self.setUp();self.auto.cfg.update(exploration_mode='frontier',frontier_controller='nav2')
+                self.start();self.current(.1,view=incomplete)
+                self.assertEqual(self.current(time_after,**changes),(0.,0.))
+                self.assertEqual(self.auto.reason,reason)
         self.setUp();self.message['maxDurationSec']=10;self.start()
         for i in range(1,21):self.auto.accept({**self.message,'action':'RENEW'},i*.5,POSE,.9)
         self.current(10.1);self.assertEqual(self.auto.reason,'TIME_LIMIT')
+
+    def test_brief_pose_loss_holds_the_current_run_until_tf_is_stable(self):
+        self.start()
+        self.assertGreater(self.current(.10)[0], 0.)
+        self.assertEqual(self.current(.20, pose=None), (0., 0.))
+        self.assertEqual(self.auto.reason, 'WAITING_FOR_MAPPING_POSE')
+        self.assertEqual(self.auto.phase, 'RUNNING')
+        self.auto.accept({**self.message, 'action': 'RENEW'}, .30, None, .9)
+        self.assertEqual(self.current(.35), (0., 0.))
+        self.assertEqual(self.current(.45), (0., 0.))
+        self.assertGreater(self.current(.55)[0], 0.)
+        self.assertEqual(self.auto.start_at, 0.)
+
+    def test_persistent_pose_loss_and_lease_loss_end_the_run(self):
+        self.start()
+        self.current(.10, pose=None)
+        self.auto.accept({**self.message, 'action': 'RENEW'}, .70, None, .9)
+        self.assertEqual(self.current(1.12, pose=None), (0., 0.))
+        self.assertEqual(self.auto.reason, 'MAPPING_POSE_NOT_READY')
+        self.setUp()
+        self.start()
+        self.current(.10, pose=None)
+        self.assertEqual(self.current(.91), (0., 0.))
+        self.assertEqual(self.auto.reason, 'CONTROL_LEASE_EXPIRED')
 
     def test_clear_corridor_turn_choice_and_rotation_envelope(self):
         self.start()
@@ -121,7 +169,9 @@ class AutonomyTests(unittest.TestCase):
         self.assertEqual(self.auto.reason,'ROTATION_ENVELOPE_BLOCKED')
 
     def test_return_requires_departure_time_travel_and_heading(self):
-        self.message['stopOnReturn']=True;self.start();self.current(.1)
+        self.auto.cfg['stop_on_return']=True
+        self.start();self.current(.1)
+        self.assertTrue(self.auto.stop_on_return)
         self.assertEqual(self.auto.phase,'RUNNING')
         self.auto.cfg['min_return_sec']=.1;self.auto.cfg['min_return_travel_m']=1.
         for i in range(1,17):
@@ -131,6 +181,45 @@ class AutonomyTests(unittest.TestCase):
             if self.auto.phase=='STOPPED':break
         self.assertEqual(self.auto.reason,'RETURNED_TO_START')
         self.assertFalse(self.auto.status(100)['coverage_complete'])
+
+    def test_nav2_frontier_crossing_start_does_not_finish_before_coverage(self):
+        self.auto.cfg.update(exploration_mode='frontier',frontier_controller='nav2',
+                             stop_on_return=True,min_return_sec=.1,min_return_travel_m=1.)
+        self.start()
+        for i in range(1,17):
+            now=i*.2
+            self.auto.accept({**self.message,'action':'RENEW'},now,POSE,.9)
+            x=i*.1 if i<=8 else (16-i)*.1
+            self.current(now,pose={**POSE,'x_m':x},hold=True)
+        self.assertGreater(self.auto.travel,1.)
+        self.assertTrue(self.auto.departed)
+        self.assertEqual(self.auto.phase,'RUNNING')
+        self.assertFalse(self.auto.status(3.2)['coverage_complete'])
+
+    def test_nav2_returns_after_coverage_without_requiring_final_yaw(self):
+        self.auto.cfg.update(exploration_mode='frontier',frontier_controller='nav2',
+                             stop_on_return=True)
+        self.start()
+        far={**POSE,'x_m':.8}
+        self.auto.departed=True
+        self.assertEqual(self.auto.complete_frontier_coverage(far,True),(0.,0.))
+        self.assertTrue(self.auto.returning)
+        self.assertEqual(self.auto.reason,'RETURNING_TO_START')
+        self.assertFalse(self.auto.status(.1)['coverage_complete'])
+        self.assertEqual(self.current(.2,pose={**POSE,'yaw_rad':math.pi},hold=True),(0.,0.))
+        self.assertEqual(self.auto.reason,'COVERAGE_COMPLETE')
+        self.assertTrue(self.auto.status(.2)['coverage_complete'])
+
+    def test_returning_still_stops_if_the_scan_or_control_lease_is_stale(self):
+        for kwargs,now,reason in (({'age':.8},.2,'LIDAR_STALE'),({},1.,'CONTROL_LEASE_EXPIRED')):
+            self.setUp()
+            self.auto.cfg.update(exploration_mode='frontier',frontier_controller='nav2',stop_on_return=True)
+            self.start()
+            self.auto.departed=True
+            self.auto.complete_frontier_coverage({**POSE,'x_m':.8},True)
+            self.current(now,**kwargs)
+            self.assertEqual(self.auto.reason,reason)
+            self.assertFalse(self.auto.status(now)['coverage_complete'])
 
     def test_scan_geometry_coverage_inf_and_obstacles(self):
         scan=SimpleNamespace(angle_min=-math.pi,angle_increment=math.tau/360,range_min=.05,range_max=8.,ranges=[float('inf')]*360)
@@ -210,6 +299,64 @@ class MappingIntegrationTests(unittest.IsolatedAsyncioTestCase):
             'map_pose':{'fresh':True,'value':{**POSE,'map_id':None,'mapping_session_id':item.state['session_id']}},
             'gate':{'value':'{"reason":"CLEAR"}'}}
         return item,fixture
+
+    async def test_pose_hold_revokes_motion_and_accepts_renewal(self):
+        import sys
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock, patch
+        item, fixture = self.manager()
+        packet = fixture.stop_packet(durationMs=900, autonomy=dict(
+            action='START', runId=RUN, maxDurationSec=180, stopOnReturn=False))
+        telemetry = item.adapter.telemetry()
+        item.adapter.node.get_logger = Mock()
+        def twist():
+            return NS(linear=NS(x=0., y=0., z=0.), angular=NS(x=0., y=0., z=0.))
+        with patch('mediassist.mapping.time.monotonic', return_value=10.), patch.dict(sys.modules, {
+                'geometry_msgs.msg': NS(Twist=twist)}):
+            item.receive_control(packet, packet['transportSessionId'], True, True)
+            await item.tick(True, True)
+            self.assertTrue(item.adapter.lease_message.call_args.args[0])
+            item.adapter.telemetry = lambda: {**telemetry, 'map_pose': {'fresh': False}}
+            await item.tick(True, True)
+            self.assertEqual(item.auto.reason, 'WAITING_FOR_MAPPING_POSE')
+            self.assertEqual(item.velocity.publish.call_args.args[0].linear.x, 0.)
+            self.assertFalse(item.adapter.lease_message.call_args.args[0])
+            renewal = fixture.stop_packet(sequenceNo=2, durationMs=900,
+                                          autonomy={**packet['autonomy'], 'action': 'RENEW'})
+            item.receive_control(renewal, packet['transportSessionId'], True, True)
+            self.assertEqual(item.auto.phase, 'RUNNING')
+
+    async def test_coverage_hold_revokes_the_motion_lease_with_a_latched_nav2_goal(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock, Mock, patch
+        from mediassist.frontier_mapping import FrontierWorker
+        from mediassist.mapping_navigator import MappingNavigator
+        item,fixture=self.manager()
+        item.auto.cfg.update(exploration_mode='frontier',frontier_controller='nav2')
+        item.exploration=FrontierWorker(item.auto.cfg)
+        item.exploration.poll=Mock(return_value=(None,None))
+        item.navigator=MappingNavigator(item.adapter,item.exploration)
+        item.navigator.target={'x_m':1.}
+        item.navigator.stop=AsyncMock()
+        item.navigator.tick=AsyncMock()
+        item.adapter.node.get_logger=Mock()
+        packet=fixture.stop_packet(durationMs=900,autonomy=dict(action='START',runId=RUN,maxDurationSec=180,stopOnReturn=False))
+        def twist():return NS(linear=NS(x=0.,y=0.,z=0.),angular=NS(x=0.,y=0.,z=0.))
+        with patch('mediassist.mapping.time.monotonic',return_value=10.),patch.dict(sys.modules,{'geometry_msgs.msg':NS(Twist=twist)}):
+            item.receive_control(packet,packet['transportSessionId'],True,True)
+            item.auto_scan=({'valid':False,'reason':'LIDAR_COVERAGE_NOT_READY','scan_stamp_ns':10},10.)
+            await item.tick(True,True)
+            self.assertEqual(item.auto.reason,'WAITING_FOR_LIDAR_COVERAGE')
+            self.assertEqual(item.velocity.publish.call_args.args[0].linear.x,0.)
+            self.assertFalse(item.adapter.lease_message.call_args.args[0])
+            item.navigator.tick.assert_not_awaited()
+            item.navigator.stop.assert_not_awaited()
+            renewal=fixture.stop_packet(sequenceNo=2,durationMs=900,autonomy={**packet['autonomy'],'action':'RENEW'})
+            item.receive_control(renewal,packet['transportSessionId'],True,True)
+            other=fixture.stop_packet(sequenceNo=3,durationMs=900,autonomy={**packet['autonomy'],
+                                                                            'runId':'22222222-2222-4222-8222-222222222222'})
+            with self.assertRaisesRegex(StepError,'AUTONOMY_LIDAR_NOT_READY'):
+                item.receive_control(other,packet['transportSessionId'],True,True)
 
     async def test_start_tick_stop_and_terminal_latch_share_one_motion_publisher(self):
         import sys

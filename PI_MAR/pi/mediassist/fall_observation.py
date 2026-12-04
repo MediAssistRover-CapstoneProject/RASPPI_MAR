@@ -266,7 +266,8 @@ class FallObservation:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            logging.info('FALL_OBSERVATION_UNAVAILABLE code=%s', getattr(error, 'code', type(error).__name__))
+            logging.info('FALL_OBSERVATION_UNAVAILABLE observation=%s step=%s code=%s',
+                         body['observationId'], body['jobStepId'], getattr(error, 'code', type(error).__name__))
         finally:
             finish_hold = getattr(worker.adapter, 'end_fall_motion_hold', None)
             if finish_hold is not None:

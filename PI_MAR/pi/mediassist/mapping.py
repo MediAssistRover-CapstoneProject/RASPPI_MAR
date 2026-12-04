@@ -151,11 +151,12 @@ class MappingManager:
         from rclpy.time import Time
         age=0.
         try:
-            age=(self.adapter.node.get_clock().now().nanoseconds-Time.from_msg(msg.header.stamp).nanoseconds)/1e9
+            stamp=Time.from_msg(msg.header.stamp)
+            age=(self.adapter.node.get_clock().now().nanoseconds-stamp.nanoseconds)/1e9
             if not 0<=age<=self.auto.cfg['scan_max_age_sec']:return
             if msg.header.frame_id==self.adapter.cfg['ros']['base_frame']: transform=(0.,0.,0.)
             else:
-                tf=self.adapter.tf_buffer.lookup_transform(self.adapter.cfg['ros']['base_frame'],msg.header.frame_id,Time.from_msg(msg.header.stamp)).transform
+                tf=self.adapter.tf_buffer.lookup_transform(self.adapter.cfg['ros']['base_frame'],msg.header.frame_id,stamp).transform
                 q=tf.rotation
                 norm=q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w
                 normal=1-2*(q.x*q.x+q.y*q.y)
@@ -164,6 +165,7 @@ class MappingManager:
             config=self.auto.cfg
             if getattr(self,'navigator',None) is not None:config={**config,'include_points':True}
             view=scan_view(msg,transform,config)
+            view['scan_stamp_ns']=stamp.nanoseconds
         except Exception:
             view={'valid':False,'reason':'LIDAR_TF_NOT_READY'}
         with self.lock:self.auto_scan=(view,time.monotonic()-max(0.,age))
@@ -240,7 +242,8 @@ class MappingManager:
                 telemetry=self.adapter.telemetry()
                 if not self.adapter.health()['sensors_ready'] or telemetry.get('odom_speed',{}).get('age_sec',99)>.5:raise StepError('SENSORS_NOT_READY')
                 sample=telemetry.get('map_pose',{})
-                if not sample.get('fresh'):raise StepError('MAPPING_POSE_NOT_READY')
+                starting = options['action'] == 'START' and auto.run_id != options['runId']
+                if starting and not sample.get('fresh'):raise StepError('MAPPING_POSE_NOT_READY')
                 self.adapter._check_graph()
                 if self.gamepad:
                     drive = getattr(self, 'manual_drive', None)
@@ -251,8 +254,13 @@ class MappingManager:
                         with self.gamepad.lock:
                             if any(abs(v)>.02 for v in self.gamepad.axes):
                                 raise StepError('RETURN_GAMEPAD_TO_NEUTRAL')
-                view,at=self.auto_scan
-                if not view or not view.get('valid') or time.monotonic()-at>auto.cfg['scan_max_age_sec']:
+                with self.lock:view,at=self.auto_scan
+                scan_age=time.monotonic()-at
+                # Renewals may keep the same run alive while its wheels are held.
+                # A different run still needs a valid scan before it can start.
+                coverage_renewal=(getattr(self,'auto_selected',False) and auto.phase=='RUNNING'
+                                  and auto.run_id==options['runId'] and auto.recoverable_scan(view,scan_age))
+                if not coverage_renewal and (not view or not view.get('valid') or not 0<=scan_age<=auto.cfg['scan_max_age_sec']):
                     raise StepError('AUTONOMY_LIDAR_NOT_READY')
             else:sample={}
             if auto is None:raise StepError('AUTONOMY_NOT_CONFIGURED')
@@ -309,9 +317,17 @@ class MappingManager:
         from geometry_msgs.msg import Twist
         y=0.
         nav_requested=None
+        scan_limited=None
+        guard_reason=None
         navigator=getattr(self,'navigator',None)
         if navigator and navigator.active and (not self.active or not self.auto_selected or self.auto.phase!='RUNNING'):
             await navigator.stop()
+        telemetry = None
+        if navigator and self.active and ready and idle and self.state.get('state')=='MAPPING':
+            telemetry=self.adapter.telemetry()
+            sample=telemetry.get('map_pose',{})
+            if sample.get('fresh') and sample.get('value'):
+                navigator.record_trail(self.state['session_id'],sample['value'],time.monotonic())
         if getattr(self,'manual_drive',None) and not getattr(self,'auto_selected',False):
             handled = self.manual_drive.tick(self, ready, idle)
             self.state['autonomy']=self.auto_status()
@@ -346,7 +362,10 @@ class MappingManager:
         auto_selected=bool(auto and getattr(self,'auto_selected',False))
         if auto_selected:
             auto_run=auto.run_id
-            telemetry=self.adapter.telemetry();sample=telemetry.get('map_pose',{})
+            telemetry=telemetry or self.adapter.telemetry();sample=telemetry.get('map_pose',{})
+            pose_diagnostic = getattr(self.adapter, 'raw_map_tf_diagnostic', {})
+            pose_hold_started = auto.pose_hold_at
+            scan_hold_started = auto.scan_hold_at
             with self.lock:view,at=self.auto_scan
             old_phase=auto.phase
             with self.lock:grid=self.grid;map_revision=self.revision
@@ -370,20 +389,45 @@ class MappingManager:
             now=time.monotonic();pose=sample.get('value') if sample.get('fresh') else None
             plan_result=None;plan_error=None;heading=None
             if auto.cfg['exploration_mode']=='frontier' and auto.phase=='RUNNING' and grid and pose:
-                from .frontier_mapping import guidance
-                plan_result,plan_error=self.exploration.poll(grid[0],pose,map_revision,now,auto.run_id,now-auto.start_at,auto.travel)
-                heading=guidance(plan_result,pose) if not navigator else None
-            # Frontier availability chooses the NEXT goal. It must not cancel
-            # an accepted Nav2 route merely because the scan now observes its
-            # destination. Nav2 still checks the live route and footprint.
+                if auto.returning:
+                    plan_result={'state':'FRONTIERS_PRESENT','reason':'RETURNING_TO_START','goal':auto.start_pose}
+                elif navigator and navigator.egress is not None:
+                    self.exploration.invalidate_plan()
+                else:
+                    from .frontier_mapping import guidance
+                    plan_result,plan_error=self.exploration.poll(grid[0],pose,map_revision,now,auto.run_id,now-auto.start_at,auto.travel)
+                    heading=guidance(plan_result,pose) if not navigator else None
+            # Keep an active route through temporary coverage changes. The
+            # navigator can replace it only after verifying the old frontier.
             continue_goal=bool(navigator and navigator.active and not plan_error and plan_result
                 and plan_result.get('seed_body_clear') is True
                 and plan_result['reason'] in ('FRONTIERS_UNREACHABLE','OBSERVED_AND_VISITED_REACHABLE_SPACE','NO_SIGNIFICANT_REACHABLE_FRONTIER'))
             side_active=bool(navigator and (getattr(navigator,'side',None) is not None
-                or getattr(navigator,'observation',None) is not None or getattr(navigator,'side_pending',False)))
+                or getattr(navigator,'observation',None) is not None or getattr(navigator,'side_pending',False)
+                or navigator.egress is not None))
             hold=auto.cfg['exploration_mode']=='frontier' and not (continue_goal or side_active) and (plan_result is None or plan_result['state'] in ('NO_FRONTIERS','BLOCKED'))
             reactive=auto.cfg['exploration_mode']=='reactive' and auto.cfg['vehicle']=='rigid'
             x,z=auto.current(now,view,now-at,pose,moving,'SENSORS_OR_SESSION_NOT_READY',gate,heading,hold or bool(navigator) or reactive)
+            waiting_for_pose = auto.pose_hold_at is not None
+            waiting_for_scan = auto.scan_hold_at is not None
+            if waiting_for_scan and scan_hold_started is None:
+                coverage={key:view.get(key) for key in ('angle_bins','valid_angle_bins','samples','valid_samples')}
+                self.adapter.node.get_logger().warning('MAPPING_LIDAR_HOLD '+json.dumps(coverage))
+            elif scan_hold_started is not None and not waiting_for_scan and auto.phase=='RUNNING':
+                self.adapter.node.get_logger().info(f'MAPPING_LIDAR_RESUMED hold_sec={now-scan_hold_started:.3f}')
+                if navigator:self.adapter.clear_navigation_velocity()
+            if waiting_for_pose and pose_hold_started is None:
+                self.adapter.node.get_logger().warning('MAPPING_TF_HOLD '+json.dumps(pose_diagnostic))
+                if navigator:
+                    navigator.side=None
+                    navigator.side_pending=False
+                    navigator.observation=None
+                    navigator.egress=None
+            elif pose_hold_started is not None and auto.phase == 'RUNNING' and not waiting_for_pose:
+                self.adapter.node.get_logger().info('MAPPING_TF_RESUMED '+json.dumps({
+                    'hold_sec': round(now-pose_hold_started,3), **pose_diagnostic}))
+                if navigator:
+                    self.adapter.clear_navigation_velocity()
             rear_blocked=auto.reason=='REPLANNING_REAR_BLOCKED' and auto.phase=='RUNNING'
             lidar_blocked=auto.reason=='REPLANNING_LIDAR_BLOCKED' and auto.phase=='RUNNING'
             route_blocked=rear_blocked or lidar_blocked
@@ -396,10 +440,13 @@ class MappingManager:
             if replan_blocked and navigator and navigator.active:
                 target=navigator.target
                 await navigator.stop()
-                navigator.side_pending=True
-                if target:self.exploration.exclude_goal(target,now,ttl=15.)
-                plan_result=None
-            authorized=auto.phase=='RUNNING' and now<auto.deadline
+                if auto.returning:
+                    auto.stop('RETURN_ROUTE_UNAVAILABLE')
+                else:
+                    navigator.side_pending=True
+                    if target:self.exploration.exclude_goal(target,now,ttl=15.)
+                    plan_result=None
+            authorized=auto.phase=='RUNNING' and now<auto.deadline and not (waiting_for_pose or waiting_for_scan)
             if reactive and authorized:
                 from .lidar_reactive import LidarReactive
                 if not hasattr(self,'lidar_reactive'):self.lidar_reactive=LidarReactive()
@@ -418,13 +465,15 @@ class MappingManager:
                 elif side_active:
                     if navigator.side_pending:
                         navigator.start_sideways(auto.run_id,pose,now,grid[0],view,telemetry.get('odom_speed',{}))
-                    was_recovering=navigator.side is not None or getattr(navigator,'observation',None) is not None
+                    was_egress=navigator.egress is not None
+                    was_recovering=was_egress or navigator.side is not None or getattr(navigator,'observation',None) is not None
                     x,y,z=navigator.sideways_velocity(pose,now,grid[0],view)
                     if was_recovering and not (x or y or z):
+                        moving=False
                         self.exploration.invalidate_plan()
                         self.exploration.no_progress(now,False)
-                        navigator.recovery_reason='REPLANNING_AFTER_SIDEWAYS'
-                    auto.reason=('MAPPING_OBSERVING_ROTATION' if z else
+                        if not was_egress:navigator.recovery_reason='REPLANNING_AFTER_SIDEWAYS'
+                    auto.reason=(navigator.recovery_reason if was_egress else 'MAPPING_OBSERVING_ROTATION' if z else
                                  'MAPPING_REPOSITIONING' if x or y else
                                  navigator.recovery_reason or 'REPLANNING_AFTER_SIDEWAYS')
                 elif plan_result is None:x,z=0.,0.;auto.reason='PLANNING_FRONTIERS'
@@ -438,7 +487,8 @@ class MappingManager:
                             x,y,z=navigator.sideways_velocity(pose,now,grid[0],view)
                             if navigator.active:
                                 hold=False
-                                auto.reason=('MAPPING_OBSERVING_ROTATION' if z else
+                                auto.reason=(navigator.recovery_reason if navigator.egress is not None else
+                                             'MAPPING_OBSERVING_ROTATION' if z else
                                              'MAPPING_REPOSITIONING' if x or y else
                                              navigator.recovery_reason or 'REPLANNING_AFTER_SIDEWAYS')
                     elif (plan_result.get('seed_block_kind') in ('unknown','boundary')
@@ -449,24 +499,45 @@ class MappingManager:
                     x,z=0.,0.;auto.reason='CONFIRMING_COVERAGE'
                     if self.exploration.tracker.complete:
                         from .frontier_mapping import source_signature
-                        if plan_result['source_signature']==source_signature(grid[0]):x,z=auto.stop('COVERAGE_COMPLETE')
+                        if plan_result['source_signature']==source_signature(grid[0]):
+                            x,z=auto.complete_frontier_coverage(pose, bool(navigator))
+                            self.adapter.node.get_logger().info(
+                                f'MAPPING_COVERAGE_CONFIRMED run={auto.run_id} returning={auto.returning}')
                 elif self.exploration.no_progress(now,bool(heading and heading['hold'])):
                     x,z=auto.stop('FRONTIER_NO_PROGRESS')
                 elif navigator:
                     try:
-                        (x,y,z),auto.reason=await navigator.tick(plan_result,pose,now)
-                        from .autonomous_mapping import nav2_assist
-                        requested=(x,y,z)
-                        nav_requested=requested
-                        with self.lock:view,at=self.auto_scan
-                        checked_at=time.monotonic()
-                        limited=nav2_assist(requested,view,auto.cfg,max(0.,checked_at-at))
-                        if limited!=(x,y,z):auto.reason='FOLLOW_FRONTIER_NAV2_SLOWED'
-                        x,y,z=limited
+                        retargeted = (not auto.returning and plan_result['state']=='FRONTIERS_PRESENT'
+                                      and await navigator.retarget_observed(plan_result,grid[0],pose,now))
+                        if retargeted:
+                            x,y,z=0.,0.,0.
+                            moving=False
+                            auto.reason='REPLANNING_OBSERVED_FRONTIER'
+                            self.adapter.node.get_logger().info(f'MAPPING_FRONTIER_RETARGET run={auto.run_id} revision={map_revision}')
+                        else:
+                            (x,y,z),nav_reason=await navigator.tick(plan_result,pose,now)
+                            auto.reason=nav_reason
+                            if nav_reason=='REPLANNING_ROTATION_OSCILLATION':
+                                moving=False
+                            if auto.returning and (nav_reason in ('RETURN_FINISHED','OBSERVING_FRONTIER','RETURN_ROUTE_UNAVAILABLE')
+                                                   or nav_reason.startswith('REPLANNING_')):
+                                x,z=auto.stop('COVERAGE_COMPLETE' if auto.near_start(pose) else 'RETURN_ROUTE_UNAVAILABLE')
+                                y=0.
+                            else:
+                                from .autonomous_mapping import nav2_assist
+                                nav_requested=(x,y,z)
+                                with self.lock:view,at=self.auto_scan
+                                scan_limited=nav2_assist(nav_requested,view,auto.cfg,max(0.,time.monotonic()-at))
+                                x,y,z=scan_limited
+                                if auto.returning:
+                                    auto.reason='RETURNING_TO_START'
+                                elif scan_limited!=nav_requested:
+                                    auto.reason='FOLLOW_FRONTIER_NAV2_SLOWED'
                     except Exception as error:
                         x,z=auto.stop(getattr(error,'code','NAV2_MAPPING_FAILED'));y=0.
             if not authorized or auto.phase!='RUNNING':x,y,z=0.,0.,0.
-            if navigator and navigator.active and (auto.phase!='RUNNING' or hold):await navigator.stop()
+            if navigator and navigator.active and (auto.phase!='RUNNING' or hold and not (waiting_for_pose or waiting_for_scan)):
+                await navigator.stop()
             self.state['autonomy']=self.auto_status()
             if old_phase!=auto.phase:
                 self.persist()
@@ -475,7 +546,8 @@ class MappingManager:
                         'reason':auto.reason,'front_clearance_m':view.get('front_m') if view else None,
                         'nearest_lidar_m':view.get('nearest_lidar_m') if view else None,
                         'lidar_stop_distance_m':auto.cfg['lidar_stop_distance_m'],
-                        'footprint':auto.cfg['footprint'],'plan_reason':plan_result.get('reason') if plan_result else None}))
+                        'footprint':auto.cfg['footprint'],'plan_reason':plan_result.get('reason') if plan_result else None,
+                        'map_tf':pose_diagnostic}))
                     self.save_autonomy_diagnostic(plan_result,pose,view)
         elif auto and auto.cfg['enabled'] and auto.cfg['manual_lidar_assist'] and moving:
             from .autonomous_mapping import manual_assist
@@ -492,15 +564,19 @@ class MappingManager:
             with self.lock:
                 view,at=self.auto_scan
                 grid=self.grid
-            permit=(self.auto_selected and auto.run_id==auto_run and auto.phase=='RUNNING'
-                    and output_at<auto.deadline and output_at-auto.start_at<auto.duration)
-            sensors_fresh=(output_at-at<=auto.cfg['scan_max_age_sec'] and grid is not None
+            permit=(self.auto_selected and auto.run_id==auto_run and auto.phase=='RUNNING' and not waiting_for_pose
+                    and not waiting_for_scan and output_at<auto.deadline and output_at-auto.start_at<auto.duration)
+            sensors_fresh=(view and view.get('valid') and 0<=output_at-at<=auto.cfg['scan_max_age_sec'] and grid is not None
                            and output_at-grid[1]<=min(2.,self.cfg['max_map_age_sec']))
             if not (permit and sensors_fresh):
+                guard_reason = ('LIDAR_COVERAGE_HOLD' if waiting_for_scan else
+                                'CONTROL_OR_POSE_HOLD' if not permit else 'STALE_SCAN_OR_MAP')
                 x,y,z=0.,0.,0.
+                moving=False
                 if navigator:
                     navigator.side=None
                     if hasattr(navigator,'observation'):navigator.observation=None
+                    navigator.egress=None
                     if not permit:navigator.side_pending=False
         if moving:
             target = (max(-cap,min(x,cap)),
@@ -520,6 +596,16 @@ class MappingManager:
                     with self.lock:view,at=self.auto_scan
                     applied,reason=limit_velocity((msg.linear.x,msg.linear.y,msg.angular.z),
                                                  view,time.monotonic()-at,auto.cfg)
+                    if navigator.egress is not None and any(applied):
+                        from .mapping_navigator import translation_sweep_clear
+                        speed=math.hypot(*applied[:2])
+                        horizon=min(.15,max(.02,speed*(max(0.,time.monotonic()-at)+.35)+speed**2/1.2))
+                        if (not speed or abs(applied[2])>1e-6
+                                or not translation_sweep_clear(grid[0],pose,view,auto.cfg['footprint'],
+                                    auto.cfg['stop_margin_m'],tuple(v*horizon/speed for v in applied[:2]),
+                                    getattr(self.adapter,'zones',None))):
+                            applied,reason=(0.,0.,0.),'ROOM_EXIT_PUBLISHED_SWEEP_BLOCKED'
+                    guard_reason=reason
                     msg.linear.x,msg.linear.y,msg.angular.z=applied
                     self.holonomic_ramp.value=applied
                     x,y,z=applied
@@ -534,6 +620,21 @@ class MappingManager:
             if hasattr(self,'holonomic_ramp'):self.holonomic_ramp.reset()
         self.velocity.publish(msg)
         self.adapter.lease_message(bool(moving and (x or y or z)), cap)
+        if auto_selected and auto.phase=='RUNNING':
+            sampled_at=time.monotonic()
+            if sampled_at>=getattr(self,'next_motion_log_at',0.):
+                self.next_motion_log_at=sampled_at+1.
+                self.log_autonomy_motion(auto, plan_result, map_revision, gate, guard_reason,
+                                         nav_requested, scan_limited, (msg.linear.x,msg.linear.y,msg.angular.z))
+
+    def log_autonomy_motion(self, auto, plan, revision, gate, guard_reason, requested, limited, published):
+        def sample(vector):
+            return None if vector is None else [round(v,4) if math.isfinite(v) else None for v in vector]
+        self.adapter.node.get_logger().info('MAPPING_MOTION '+json.dumps({
+            'run':auto.run_id,'reason':auto.reason,'returning':auto.returning,'map_revision':revision,
+            'plan':(plan or {}).get('reason'),'gate':gate.get('reason') if isinstance(gate,dict) else None,
+            'guard':guard_reason,'nav2':sample(requested),'scan_limited':sample(limited),'published':sample(published)
+        },separators=(',',':')))
 
     async def preview(self):
         rate = min(self.state.get('preview_rate_hz',0.2), self.cfg.get('max_preview_rate_hz',0.2))

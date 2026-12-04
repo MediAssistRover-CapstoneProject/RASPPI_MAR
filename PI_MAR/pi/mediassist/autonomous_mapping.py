@@ -2,6 +2,11 @@
 import math
 from .contracts import StepError
 
+POSE_RECOVERY_WINDOW_SEC = 1.0
+POSE_STABLE_SEC = .15
+LIDAR_COVERAGE_RECOVERY_SEC = .60
+LIDAR_COVERAGE_RECOVERY_FRAMES = 3
+
 
 def configuration(mapping):
     cfg = mapping.setdefault('autonomy', {})
@@ -13,18 +18,22 @@ def configuration(mapping):
                     manual_lidar_assist=False,frontier_min_length_m=.20,coverage_stable_sec=15.,
                     coverage_min_duration_sec=30.,coverage_min_travel_m=0.,coverage_min_area_m2=.5,
                     frontier_no_progress_sec=15.,frontier_stall_sec=8.,frontier_goal_timeout_sec=60.,
+                    frontier_stationary_replan_sec=2.,
                     lidar_stop_distance_m=.10,frontier_controller='nav2',frontier_blocked_replan_sec=1.5,
                     frontier_escape_min_m=.10,frontier_escape_max_m=.15,
                     frontier_observation_rotation=True,frontier_observation_max_rad=math.tau,
                     frontier_lidar_avoidance=True,
-                    visit_known_space=False,visit_radius_m=.6,reverse_enabled=False,max_reverse_mps=.1,control_pause_sec=0.)
+                    visit_known_space=False,visit_radius_m=.6,reverse_enabled=False,max_reverse_mps=.1,
+                    control_pause_sec=0.,stop_on_return=False)
     for key, value in defaults.items(): cfg.setdefault(key, value)
     if cfg['vehicle'] not in ('rigid','articulated'):raise StepError('INVALID_AUTONOMY_VEHICLE')
     if cfg['frontier_controller'] not in ('nav2','reactive'):raise StepError('INVALID_FRONTIER_CONTROLLER')
     if cfg['exploration_mode'] not in ('reactive','frontier') or type(cfg['manual_lidar_assist']) is not bool:
         raise StepError('INVALID_EXPLORATION_CONFIG')
     if type(cfg.get('enabled')) is not bool: raise StepError('INVALID_AUTONOMY_CONFIG')
-    if any(type(cfg[k]) is not bool for k in ('visit_known_space','reverse_enabled','frontier_observation_rotation','frontier_lidar_avoidance')):raise StepError('INVALID_AUTONOMY_CONFIG')
+    if any(type(cfg[k]) is not bool for k in ('visit_known_space','reverse_enabled','frontier_observation_rotation',
+                                            'frontier_lidar_avoidance','stop_on_return')):
+        raise StepError('INVALID_AUTONOMY_CONFIG')
     if cfg['reverse_enabled'] and (cfg['vehicle']!='rigid' or cfg['frontier_controller']!='nav2' or cfg['exploration_mode']!='frontier'):
         raise StepError('AUTONOMOUS_REVERSE_REQUIRES_RIGID_NAV2')
     # The final manual/MOVE braking profile also covers the vendor's 2 rad/s
@@ -40,6 +49,7 @@ def configuration(mapping):
                           ('coverage_min_duration_sec',20,120),('coverage_min_travel_m',0.,5.),
                           ('coverage_min_area_m2',.3,10.),('frontier_no_progress_sec',10,60),
                           ('frontier_stall_sec',2,20),('frontier_goal_timeout_sec',15,180),('frontier_blocked_replan_sec',.2,2.),
+                          ('frontier_stationary_replan_sec',2.,3.),
                           ('frontier_escape_min_m',.05,.15),('frontier_escape_max_m',.05,.15),('lidar_stop_distance_m',.05,.50),
                           ('frontier_observation_max_rad',.35,math.tau),
                           ('visit_radius_m',.3,1.5),('max_reverse_mps',.02,.8),('control_pause_sec',0.,2.)):
@@ -94,7 +104,9 @@ def scan_view(scan, transform, cfg):
             valid_bins.add(slot); valid += 1
             points.append((tx + distance * math.cos(a), ty + distance * math.sin(a)))
         if len(bins) < 34 or len(valid_bins) < 33 or valid < selected * .8:
-            return {'valid': False, 'reason': 'LIDAR_COVERAGE_NOT_READY'}
+            return {'valid': False, 'reason': 'LIDAR_COVERAGE_NOT_READY',
+                    'angle_bins':len(bins),'valid_angle_bins':len(valid_bins),
+                    'samples':selected,'valid_samples':valid}
         front = scan.range_max - f['front']
         left = right = scan.range_max
         lateral_left=lateral_right=back=scan.range_max
@@ -145,11 +157,15 @@ class AutoMapper:
         self.run_id = None; self.phase = 'IDLE'; self.reason = 'NOT_STARTED'
         self.start_at = self.deadline = 0.; self.last_pose = self.start_pose = None
         self.travel = 0.; self.departed = False; self.turn = 0.; self.turn_at = None
-        self.stop_on_return = False; self.duration = cfg['max_duration_sec']
+        self.stop_on_return = cfg.get('stop_on_return', False); self.duration = cfg['max_duration_sec']
         self.last_now = self.end_at = None
         self.save_on_complete=False
+        self.returning = False
         self.pose_jump=None
         self.gate_blocked_at=None
+        self.pose_hold_at=None
+        self.pose_stable_at=None
+        self._clear_scan_hold()
 
     def accept(self, message, now, pose, lease_sec):
         self.last_now=now
@@ -160,10 +176,13 @@ class AutoMapper:
             if self.run_id is not None and run != self.run_id: raise StepError('AUTONOMY_RUN_MISMATCH')
             self.stop('OPERATOR_STOP'); return
         if not self.cfg['enabled']: raise StepError('AUTONOMY_NOT_CONFIGURED')
+        # The robot profile can require stopping on return for older controllers
+        # that always send false in frontier mode.
+        stop_on_return = message['stopOnReturn'] or self.cfg.get('stop_on_return', False)
         if action == 'START':
             if self.run_id == run:
                 if self.phase != 'RUNNING': raise StepError('AUTONOMY_RUN_FINISHED')
-                if (message['maxDurationSec'],message['stopOnReturn'],save_on_complete) != (self.duration,self.stop_on_return,self.save_on_complete):
+                if (message['maxDurationSec'],stop_on_return,save_on_complete) != (self.duration,self.stop_on_return,self.save_on_complete):
                     raise StepError('AUTONOMY_RUN_OPTIONS_CHANGED')
                 if now >= self.deadline+self.cfg.get('control_pause_sec',0.):
                     self.stop('CONTROL_LEASE_EXPIRED'); raise StepError('AUTONOMY_RUN_FINISHED')
@@ -176,15 +195,19 @@ class AutoMapper:
                 self.run_id, self.start_at = run, now
                 self.start_pose = {k:pose[k] for k in ('x_m','y_m','yaw_rad')}; self.last_pose = (dict(pose),now)
                 self.travel = 0.; self.departed = False; self.turn = 0.; self.turn_at = None
-                self.duration, self.stop_on_return = message['maxDurationSec'],message['stopOnReturn']
+                self.duration, self.stop_on_return = message['maxDurationSec'],stop_on_return
                 self.save_on_complete=save_on_complete
+                self.returning = False
                 self.phase, self.reason = 'RUNNING','STARTED'
                 self.end_at=None
                 self.pose_jump=None
                 self.gate_blocked_at=None
+                self.pose_hold_at=None
+                self.pose_stable_at=None
+                self._clear_scan_hold()
         elif action == 'RENEW':
             if run != self.run_id or self.phase != 'RUNNING': raise StepError('AUTONOMY_NOT_RUNNING')
-            if (message['maxDurationSec'],message['stopOnReturn'],save_on_complete) != (self.duration,self.stop_on_return,self.save_on_complete):
+            if (message['maxDurationSec'],stop_on_return,save_on_complete) != (self.duration,self.stop_on_return,self.save_on_complete):
                 raise StepError('AUTONOMY_RUN_OPTIONS_CHANGED')
             if now >= self.deadline+self.cfg.get('control_pause_sec',0.):
                 self.stop('CONTROL_LEASE_EXPIRED'); raise StepError('AUTONOMY_RUN_FINISHED')
@@ -197,7 +220,31 @@ class AutoMapper:
             self.end_at=self.last_now
         self.turn_at = None
         self.gate_blocked_at=None
+        self.pose_hold_at=None
+        self.pose_stable_at=None
+        self._clear_scan_hold()
         return (0.,0.)
+
+    def _clear_scan_hold(self):
+        self.scan_hold_at=None
+        self.scan_recovery_stamp=None
+        self.scan_recovery_frames=0
+
+    def recoverable_scan(self,view,age):
+        return (view and not view.get('valid') and view.get('reason')=='LIDAR_COVERAGE_NOT_READY'
+                and 0<=age<=self.cfg['scan_max_age_sec']
+                and self.cfg['exploration_mode']=='frontier' and self.cfg['frontier_controller']=='nav2')
+
+    def near_start(self, pose):
+        return math.hypot(pose['x_m']-self.start_pose['x_m'],
+                          pose['y_m']-self.start_pose['y_m']) <= self.cfg['return_radius_m']
+
+    def complete_frontier_coverage(self, pose, can_return):
+        if can_return and self.stop_on_return and self.departed and not self.near_start(pose):
+            self.returning = True
+            self.reason = 'RETURNING_TO_START'
+            return (0., 0.)
+        return self.stop('COVERAGE_COMPLETE')
 
     def current(self, now, view, age, pose, allowed, blocked_reason='NOT_READY', gate=None, guidance=None, hold=False):
         self.last_now=now
@@ -208,22 +255,53 @@ class AutoMapper:
             return self.stop('CONTROL_LEASE_EXPIRED')
         if now - self.start_at >= self.duration: return self.stop('TIME_LIMIT')
         if not allowed: return self.stop(blocked_reason)
-        if not view or not view.get('valid') or not 0 <= age <= self.cfg['scan_max_age_sec']:
-            return self.stop(view.get('reason','LIDAR_NOT_READY') if view and not view.get('valid') else 'LIDAR_STALE')
-        if view.get('nearest_lidar_m',math.inf)<=self.cfg['lidar_stop_distance_m']:
+        fresh_scan=0 <= age <= self.cfg['scan_max_age_sec']
+        if fresh_scan and view and view.get('valid') and view.get('nearest_lidar_m',math.inf)<=self.cfg['lidar_stop_distance_m']:
             return self.stop('LIDAR_OBSTACLE_WITHIN_10CM' if self.cfg['lidar_stop_distance_m']==.10 else 'LIDAR_OBSTACLE_WITHIN_STOP_DISTANCE')
-        if not pose or not all(math.isfinite(pose.get(k,math.nan)) for k in ('x_m','y_m','yaw_rad')):
-            return self.stop('MAPPING_POSE_NOT_READY')
-        if gate is not None and (not isinstance(gate,dict) or gate.get('reason') not in ('CLEAR','NO_LEASE','STALE_COMMAND','TURN_ENVELOPE_BLOCKED','TURN_SWEEP_SLOWDOWN','LIDAR_PADDING_ESCAPE')):
-            if not isinstance(gate,dict):return self.stop('GATE_INVALID_STATUS')
-            if gate.get('reason') in ('REAR_OBSTACLE','LIDAR_BRAKING_STOP'):
+        scan_error=(view.get('reason','LIDAR_NOT_READY') if view and not view.get('valid')
+                    else 'LIDAR_STALE' if not view or not fresh_scan else None)
+        can_wait=self.recoverable_scan(view,age)
+        if scan_error and not can_wait:return self.stop(scan_error)
+        if gate is not None and not isinstance(gate,dict):return self.stop('GATE_INVALID_STATUS')
+        gate_reason=gate.get('reason','UNKNOWN') if gate is not None else None
+        gate_scan_hold=(can_wait or self.scan_hold_at is not None) and gate_reason=='BRAKING_SCAN_NOT_READY'
+        if gate is not None and not gate_scan_hold and gate_reason not in ('CLEAR','NO_LEASE','STALE_COMMAND','TURN_ENVELOPE_BLOCKED','TURN_SWEEP_SLOWDOWN','LIDAR_PADDING_ESCAPE'):
+            if gate_reason in ('REAR_OBSTACLE','LIDAR_BRAKING_STOP'):
                 if self.gate_blocked_at is None:self.gate_blocked_at=now
                 # A vetoed reverse candidate is a reason to choose another goal,
                 # not permission to finish the whole exploration run.
-                self.reason=('REPLANNING_REAR_BLOCKED' if gate['reason']=='REAR_OBSTACLE'
+                self.reason=('REPLANNING_REAR_BLOCKED' if gate_reason=='REAR_OBSTACLE'
                              else 'REPLANNING_LIDAR_BLOCKED');return (0.,0.)
-            return self.stop('GATE_' + str(gate.get('reason','UNKNOWN')))
+            return self.stop('GATE_' + str(gate_reason))
         self.gate_blocked_at=None
+        if can_wait and self.scan_hold_at is None:self.scan_hold_at=now
+        if self.scan_hold_at is not None:
+            if now-self.scan_hold_at >= LIDAR_COVERAGE_RECOVERY_SEC:
+                return self.stop('LIDAR_COVERAGE_NOT_READY')
+            stamp=view.get('scan_stamp_ns')
+            if can_wait:
+                self.scan_recovery_frames=0
+            if stamp is not None and (self.scan_recovery_stamp is None or stamp>self.scan_recovery_stamp):
+                self.scan_recovery_stamp=stamp
+                if not can_wait:self.scan_recovery_frames+=1
+            if gate_scan_hold or self.scan_recovery_frames<LIDAR_COVERAGE_RECOVERY_FRAMES:
+                self.reason='WAITING_FOR_LIDAR_COVERAGE';return (0.,0.)
+            self._clear_scan_hold()
+        pose_valid = bool(pose) and all(math.isfinite(pose.get(k, math.nan)) for k in ('x_m', 'y_m', 'yaw_rad'))
+        if not pose_valid:
+            if self.pose_hold_at is None:
+                self.pose_hold_at = now
+            self.pose_stable_at = None
+        if self.pose_hold_at is not None:
+            if now - self.pose_hold_at >= POSE_RECOVERY_WINDOW_SEC:
+                return self.stop('MAPPING_POSE_NOT_READY')
+            if pose_valid and self.pose_stable_at is None:
+                self.pose_stable_at = now
+            if self.pose_stable_at is None or now - self.pose_stable_at < POSE_STABLE_SEC:
+                self.reason = 'WAITING_FOR_MAPPING_POSE'
+                return (0., 0.)
+            self.pose_hold_at = None
+            self.pose_stable_at = None
         previous, at = self.last_pose; dt = max(0.,now-at)
         delta = math.hypot(pose['x_m']-previous['x_m'],pose['y_m']-previous['y_m'])
         limit=.20 + max(.4,1.5*self.cfg['speed_mps'])*dt
@@ -234,8 +312,14 @@ class AutoMapper:
         distance = math.hypot(pose['x_m']-self.start_pose['x_m'],pose['y_m']-self.start_pose['y_m'])
         self.departed |= distance > self.cfg['return_radius_m']*2
         yaw_error = abs(math.atan2(math.sin(pose['yaw_rad']-self.start_pose['yaw_rad']),math.cos(pose['yaw_rad']-self.start_pose['yaw_rad'])))
-        if (self.stop_on_return and self.departed and now-self.start_at >= self.cfg['min_return_sec']
-                and self.travel >= self.cfg['min_return_travel_m'] and distance <= self.cfg['return_radius_m'] and yaw_error <= .35):
+        planned_return = (self.cfg['exploration_mode'] == 'frontier'
+                          and self.cfg.get('frontier_controller') == 'nav2')
+        if self.returning and self.near_start(pose):
+            return self.stop('COVERAGE_COMPLETE')
+        if (not planned_return and self.stop_on_return and self.departed
+                and now-self.start_at >= self.cfg['min_return_sec']
+                and self.travel >= self.cfg['min_return_travel_m']
+                and distance <= self.cfg['return_radius_m'] and yaw_error <= .35):
             return self.stop('RETURNED_TO_START')
         if hold:
             self.reason='WAITING_FOR_MAP_PLAN';return (0.,0.)

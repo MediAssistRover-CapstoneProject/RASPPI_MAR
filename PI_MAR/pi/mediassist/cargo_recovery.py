@@ -406,7 +406,7 @@ class CargoRecovery:
             # obstacle on mapped free floor; the abort alone is not evidence.
             if exc.code=='NAV_ABORTED':
                 failure=self._live_route_navigation_failure(endpoint_id)
-            elif exc.code in ('PATH_UNAVAILABLE','NAV_GATE_BLOCKED') and observed:
+            elif exc.code in ('PATH_UNAVAILABLE','NAV_GATE_BLOCKED') and 'reason' in observed:
                 failure=self._blocked_navigation_failure(endpoint_id,observed['reason'])
             elif exc.code in ('PATH_UNAVAILABLE','PATH_SEARCH_BUDGET_EXHAUSTED'):
                 raise self._path_search_failure(endpoint_id, exc) from exc

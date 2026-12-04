@@ -32,6 +32,8 @@ class OverlayTests(unittest.IsolatedAsyncioTestCase):
     def test_end_on_candidate_requires_associated_anchors_and_stationary_depth_proof(self):
         from mediassist.patrol_fall import PatrolFallObserver
         observer=object.__new__(PatrolFallObserver);observer.camera_moving=Mock(return_value=False)
+        observer.config={'depth':{'near_floor_max_height_m':.45}}
+        observer.ground_height_m=None
         observer.patient_location=Mock(return_value={'xM':1.,'yM':2.,'floorHeightM':.2})
         person=dict(image_width=640,image_height=480,bbox=[.2,.2,.6,.6],
                     keypoints=[dict(x=.4,y=.4),dict(x=.5,y=.6)],keypoint_roles=['hip','ankle'])
@@ -53,6 +55,12 @@ class OverlayTests(unittest.IsolatedAsyncioTestCase):
             observer.patient_location.assert_not_called()
         observer.patient_location.return_value=None
         self.assertEqual(observer.observation_location(None,original,(640,480),None,(S,1)),(None,None))
+        observer.ground_height_m=.2
+        approved,position=observer.observation_location(None,original,(640,480),None,None)
+        self.assertTrue(approved['suspected_fall'])
+        self.assertIsNone(position)
+        self.assertTrue(observer.visual_floor_review(approved,position,False))
+        self.assertFalse(observer.visual_floor_review(approved,position,True))
         observer.patient_location.reset_mock()
         self.assertEqual(observer.observation_location(None,original,(640,480),None,(S,1),moving=True),(None,None))
         observer.patient_location.assert_not_called()
@@ -107,7 +115,7 @@ class OverlayTests(unittest.IsolatedAsyncioTestCase):
         for value in (True,.1,.46,float('nan')):
             with self.assertRaises(StepError):configuration({**config,'end_on_max_height_m':value})
 
-    def test_end_on_candidate_requires_base_floor_transform_and_fresh_map_context(self):
+    def test_end_on_location_requires_fresh_map_but_floor_height_only_needs_base(self):
         from mediassist.patrol_fall import PatrolFallObserver
         observer=object.__new__(PatrolFallObserver);observer.camera_moving=Mock(return_value=False)
         observer.config={'depth':{'rgb_rectified':False,'floor_z_m':0.,'end_on_max_height_m':.30}}
@@ -125,6 +133,10 @@ class OverlayTests(unittest.IsolatedAsyncioTestCase):
         modules={'rclpy.time':SimpleNamespace(Time=SimpleNamespace(from_msg=lambda v:v)),
                  'tf2_ros':SimpleNamespace(TransformException=RuntimeError)}
         with patch.dict(sys.modules,modules),patch('mediassist.patrol_fall.measure_person',return_value=([(0.,.3,1.),(0.,.35,1.7)],0)):
+            self.assertIsNone(observer.patient_location((rgb,None,None,None),result,(640,480),'captured',None))
+            self.assertEqual(observer.ground_height_m,.2)
+            self.assertEqual(calls,[('base_footprint','camera_optical','capture-time')])
+            calls.clear()
             position=observer.patient_location((rgb,None,None,None),result,(640,480),'captured',(S,1))
             self.assertIsNotNone(position)
             self.assertEqual(calls,[('base_footprint','camera_optical','capture-time'),('map','camera_optical','capture-time')])
@@ -134,6 +146,7 @@ class OverlayTests(unittest.IsolatedAsyncioTestCase):
             observer.adapter.cfg['ros']['base_frame']='base_link'
             self.assertIsNone(observer.patient_location((rgb,None,None,None),result,(640,480),'captured',(S,1)))
             self.assertEqual(observer.location_reason,'BASE_FLOOR_FRAME_UNAVAILABLE')
+            self.assertIsNone(observer.ground_height_m)
 
     def test_edge_boxes_survive_every_metadata_validation_hop(self):
         from mediassist.media_runtime import overlay_value,overlay_packet
@@ -200,6 +213,8 @@ class OverlayTests(unittest.IsolatedAsyncioTestCase):
         observer.monitoring_session=S;observer.work=None;observer.camera={}
         observer.monitor_counts=dict(no_frame=0,submitted=0,ok=0,failed=0,dropped=0)
         observer.monitor_health=Mock();observer.current_revision=Mock(return_value=None)
+        observer.observation=SimpleNamespace(offer=Mock(),close=AsyncMock())
+        observer.restricted_enabled=False;observer.restricted=SimpleNamespace(close=AsyncMock())
         observer.camera_moving=Mock(return_value=False);observer.provider_outcome=Mock();observer.state=Mock()
         observer.analyze=Mock(return_value={'suspected_fall':False,'overlay':{'detections':[]}})
         observer.be=SimpleNamespace(request=Mock());seen=[]
@@ -229,6 +244,8 @@ class OverlayTests(unittest.IsolatedAsyncioTestCase):
         observer.monitoring_session=S;observer.monitor_state=None;observer.work=None;observer.camera={}
         observer.monitor_counts=dict(no_frame=0,submitted=0,ok=0,failed=0,dropped=0)
         observer.monitor_health=Mock();observer.current_revision=Mock(return_value=None)
+        observer.observation=SimpleNamespace(offer=Mock(),report_id=Mock(return_value=None),close=AsyncMock())
+        observer.restricted_enabled=False;observer.restricted=SimpleNamespace(close=AsyncMock())
         observer.camera_moving=Mock(return_value=False);observer.provider_outcome=Mock()
         observer.patient_location=Mock(return_value=None);observer.ground_valid=Mock(return_value=True)
         observer.location_reason='LOCALIZATION_NOT_READY'

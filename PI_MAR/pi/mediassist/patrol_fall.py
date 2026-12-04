@@ -173,6 +173,7 @@ class PatrolFallObserver:
         self.monitor_worker = None
         self.monitor_state = None
         self.ground_warning_at = 0.
+        self.ground_height_m = None
         self.location_reason = 'NOT_EVALUATED'
         self.overlay_warning_at = 0.
         self.overlay_published = self.overlay_rejected = 0
@@ -202,6 +203,7 @@ class PatrolFallObserver:
         self.restricted_enabled=self.restricted.enabled
         from .fall_observation import FallObservation
         self.observation = FallObservation(self)
+        self.last_moving_floor = None
 
     def display_overlay(self, result=None, status='OK'):
         """Latest-only ROS metadata. No network await or image conversion here."""
@@ -311,6 +313,56 @@ class PatrolFallObserver:
                 value = {**value, 'suspected_fall': False}
         return value
 
+    def moving_floor_observation(self, result, pair, size, captured_mono, provider_session):
+        previous = self.last_moving_floor
+        self.last_moving_floor = None
+        floor = result.get('moving_floor_candidate')
+        person = floor.get('person') if isinstance(floor, dict) else None
+        probe = floor.get('moving_probe') if isinstance(person, dict) else None
+        if (not isinstance(probe, dict) or floor.get('reason') != 'END_ON_LOWER_BODY'
+                or floor.get('ground_confirmation_required') is not True
+                or floor.get('visual_review_eligible') is not False):
+            return None
+        if pair is None or self.config.get('depth') is None:
+            self.observation._count_gate('MOVING_FLOOR_DEPTH_MISSING')
+            return None
+        from .fall_observation import bbox
+        track = floor.get('track_id')
+        box = bbox(person.get('bbox'))
+        if (type(track) is not int or person.get('track_id') != track or box is None
+                or (person.get('image_width'), person.get('image_height')) != size
+                or person.get('keypoint_roles') not in (['hip', 'ankle'], ['hip', 'knee'])):
+            return None
+        base = self.adapter.cfg['ros'].get('base_frame')
+        if not isinstance(base, str) or base.rsplit('/', 1)[-1] != 'base_footprint':
+            return None
+        from rclpy.time import Time
+        from tf2_ros import TransformException
+        depth = self.config['depth']
+        rgb = pair[0]
+        try:
+            measurement = measure_person(pair, person.get('keypoints'), depth)
+            if measurement is None:
+                self.observation._count_gate('MOVING_FLOOR_DEPTH_REJECTED')
+                return None
+            transform = self.adapter.tf_buffer.lookup_transform(base, rgb.header.frame_id, Time.from_msg(rgb.header.stamp))
+            position = project_person(measurement, transform.transform, 0., end_on=True,
+                                      max_height=depth['end_on_max_height_m'])
+        except (TransformException, StepError, ValueError):
+            self.observation._count_gate('MOVING_FLOOR_DEPTH_REJECTED')
+            return None
+        if position is None:
+            self.observation._count_gate('MOVING_FLOOR_NOT_NEAR_FLOOR')
+            return None
+        identity = (provider_session, person.get('tracking_revision'), track)
+        self.last_moving_floor = (identity, captured_mono)
+        if previous is None or previous[0] != identity or not 0 < captured_mono - previous[1] <= .8:
+            self.observation._count_gate('MOVING_FLOOR_AWAITING_SECOND_DEPTH')
+            return None
+        return {'version': 1, 'phase': 'OBSERVATION_CANDIDATE', 'reason': 'END_ON_LOWER_BODY',
+                'track_id': track, 'tracking_revision': identity[1], 'bbox': box,
+                'continuous_duration_sec': probe.get('continuous_duration_sec'), 'visual_quality': probe}
+
     def observation_location(self, pair, result, size, captured_at, revision, moving=False, stationary=True):
         """A depth-only end-on candidate can request review only after 3D proof."""
         if result.get('suspected_fall'):
@@ -341,7 +393,10 @@ class PatrolFallObserver:
         proposal={**result,'detection_kind':'PERSON_ON_FLOOR','confidence':confidence,
                   'person':person,'visual_review_eligible':False,'_depth_only_candidate':True}
         position=self.patient_location(pair,proposal,size,captured_at,revision,stationary=True)
-        if position is None:return None,None
+        # A base-frame floor measurement can justify staff review even when
+        # localization cannot supply a patient position on the map.
+        if position is None and not self.visual_floor_review(proposal, position, self.camera_moving()):
+            return None, None
         track_id=candidate.get('track_id');overlay=result.get('overlay')
         if (type(track_id) is int and isinstance(overlay,dict) and isinstance(overlay.get('detections'),list)):
             proposal['overlay']={**overlay,'detections':[
@@ -354,8 +409,9 @@ class PatrolFallObserver:
         end_on=result.get('_depth_only_candidate') is True
         self.ground_height_m = None
         self.location_diagnostics = {}
+        self.patient_location_estimate = None
         self.location_reason = 'LOCALIZATION_NOT_READY'
-        if end_on and (revision is None or not stationary):return None
+        if end_on and not stationary:return None
         if end_on and self.camera_moving():
             self.location_reason='DEPTH_FLOOR_CAMERA_MOVING';return None
         if revision is None and (pair is None or not floor_posture):
@@ -412,7 +468,10 @@ class PatrolFallObserver:
 
         try:
             transform = self.adapter.tf_buffer.lookup_transform(ros['map_frame'], rgb.header.frame_id, stamp)
-            position = project_person(measurement, transform.transform, self.config['depth']['floor_z_m'],**projection)
+            position = project_person(
+                measurement, transform.transform, self.config['depth']['floor_z_m'],
+                allow_below_floor_estimate=floor_posture and result.get('visual_review_eligible') is True,
+                **projection)
         except TransformException:
             self.location_reason = 'MAP_CAMERA_TF_UNAVAILABLE'
             return None
@@ -422,7 +481,8 @@ class PatrolFallObserver:
         if position is None:
             self.location_reason = self.location_diagnostics.get('reason','DEPTH_PROJECTION_UNAVAILABLE')
             return None
-        if floor_posture:
+        estimated = position.pop('belowFloorEstimate', False)
+        if floor_posture and not estimated:
             # Keep local height evidence even if the map plane disagrees.
             # In that case staff can review the camera without a map point.
             map_height = position['floorHeightM']
@@ -444,9 +504,15 @@ class PatrolFallObserver:
                 or type(init_revision) is not int or init_revision < 1):
             self.location_reason = 'NAVIGATION_CONTEXT_CHANGED'
             return None
+        location = dict(**position, capturedAt=captured_at, navigationSessionId=session_id,
+                        mapId=context['map_id'], mapAssetHash=context['map_asset_hash'],
+                        initializationRevision=init_revision)
+        if estimated:
+            self.patient_location_estimate = location
+            self.location_reason = 'DEPTH_BELOW_FLOOR_ESTIMATE'
+            return None
         self.location_reason = 'READY'
-        return dict(**position, capturedAt=captured_at, navigationSessionId=session_id,
-                    mapId=context['map_id'], mapAssetHash=context['map_asset_hash'], initializationRevision=init_revision)
+        return location
 
     def ground_valid(self, result, position):
         if result.get('detection_kind', 'FALL_TRANSITION') != 'PERSON_ON_FLOOR':
@@ -459,13 +525,12 @@ class PatrolFallObserver:
         return valid
 
     def visual_floor_review(self, result, position, moving):
-        if (result.get('_depth_only_candidate') is True or result.get('detection_kind') != 'PERSON_ON_FLOOR'
-                or position is not None or moving):
+        if result.get('detection_kind') != 'PERSON_ON_FLOOR' or position is not None or moving:
             return False
         height = self.ground_height_m
         if height is not None:
             return self.ground_valid(result, {'floorHeightM': height})
-        return result.get('visual_review_eligible') is True
+        return result.get('_depth_only_candidate') is not True and result.get('visual_review_eligible') is True
 
     async def report(self, step, result, captured_at, patient_location=None):
         body = dict(eventId=str(uuid4()), jobStepId=step['jobStepId'], detectedAt=captured_at,
@@ -485,16 +550,16 @@ class PatrolFallObserver:
     async def observe(self, step):
         from .media_runtime import audio_reserved
 
+        window = step['params']['window_sec']
+        deadline = time.monotonic() + window if window < 3 else None
         if self.work is not None and not self.work.done():
             try:
-                await asyncio.wait_for(asyncio.shield(self.work), 2.)
+                await asyncio.wait_for(asyncio.shield(self.work), min(2., window))
             except asyncio.TimeoutError:
                 raise StepError('PATROL_FALL_PROVIDER_BUSY') from None
             except (OSError, ValueError, http.client.HTTPException):
                 pass
         token = read_token(self.config['token_file'])
-        window = step['params']['window_sec']
-        deadline = time.monotonic() + window
         capture = Capture(self, lambda: not audio_reserved())
         successful = 0
         revision = None
@@ -502,6 +567,8 @@ class PatrolFallObserver:
         first_frame_after = math.inf
         try:
             await capture.set_enabled(True)
+            if deadline is None:
+                deadline = time.monotonic() + window
             while time.monotonic() < deadline:
                 await asyncio.sleep(.05)
                 if audio_reserved():
@@ -551,7 +618,7 @@ class PatrolFallObserver:
                     if result.get('_depth_only_candidate'):self.display_overlay(result)
                     if self.ground_valid(result, position):
                         await self.report(step, result, sample[-2], position)
-            if successful < 3:
+            if successful < (1 if window < 3 else 3):
                 raise StepError('PATROL_FALL_DATA_UNAVAILABLE')
             logging.info('PATROL_FALL_WINDOW_COMPLETED samples=%d step=%s', successful, step['jobStepId'])
             return successful
@@ -716,7 +783,18 @@ class PatrolFallObserver:
                     self.display_overlay(result)
                     # No depth/TF/localization prerequisite for a short observation
                     # request. Full incident evidence remains below, separately.
-                    self.observation.offer(worker, result, sample[-2], sample[-1], session)
+                    observation_result = result
+                    active = worker.active or {}
+                    if (moving and result.get('observation_candidate') is None and self.observation.enabled
+                            and self.observation.task is None and active.get('stepType') == 'MOVE'
+                            and active.get('params', {}).get('mode') == 'PATROL'
+                            and self.observation.next_candidate <= time.monotonic() <= sample[-1] + 1.5):
+                        candidate = self.moving_floor_observation(result, pair, size, sample[-1], session)
+                        if candidate is not None:
+                            observation_result = {**result, 'observation_candidate': candidate}
+                    else:
+                        self.last_moving_floor = None
+                    self.observation.offer(worker, observation_result, sample[-2], sample[-1], session)
                     if self.restricted_enabled and time.monotonic()-sample[-1]<=1.5:
                         try:self.restricted.update(worker,result,pair,size,sample[-2],live)
                         except (StepError,ValueError,TypeError) as error:
@@ -745,8 +823,10 @@ class PatrolFallObserver:
                             self.ground_warning_at=time.monotonic()+15.
                         continue
                     if result.get('_depth_only_candidate'):self.display_overlay(result)
-                    visual_review = self.visual_floor_review(result, position, moving or self.camera_moving())
-                    if not self.ground_valid(result, position) and not visual_review:
+                    # Staff review remains possible if the map revision changes
+                    # between taking this frame and committing the BE event.
+                    visual_review = self.visual_floor_review(result, None, moving or self.camera_moving())
+                    if not self.ground_valid(result, position) and not (position is None and visual_review):
                         if time.monotonic() >= self.ground_warning_at:
                             logging.info('%s reason=%s floor_height_m=%s depth_enabled=%s visual_review_eligible=%s',
                                 'FALL_MONITOR_GROUND_REJECTED' if self.location_reason == 'PERSON_NOT_NEAR_FLOOR'
@@ -766,10 +846,12 @@ class PatrolFallObserver:
                         pending['patientLocation'] = position
                     if visual_review:
                         pending['visualReview'] = True
+                        if self.patient_location_estimate is not None:
+                            pending['patientLocationEstimate'] = self.patient_location_estimate
                     logging.info('FALL_MONITOR_REPORT_QUEUED event=%s kind=%s visual_review=%s '
-                                 'rgbd_position_submitted=%s location_reason=%s',
+                                 'rgbd_position_submitted=%s rgbd_estimate_submitted=%s location_reason=%s',
                                  pending['eventId'], pending['detectionKind'], visual_review, position is not None,
-                                 self.location_reason)
+                                 'patientLocationEstimate' in pending, self.location_reason)
                     pending_deadline, next_report = time.monotonic() + 10., 0.
                     report_attempts, report_error = 0, 'NONE'
                 except (StepError, OSError, ValueError, http.client.HTTPException, asyncio.TimeoutError) as error:

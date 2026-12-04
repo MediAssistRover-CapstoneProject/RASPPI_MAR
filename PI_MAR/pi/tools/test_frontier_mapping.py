@@ -315,6 +315,21 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(error);self.assertIsNone(result);self.assertIsNot(worker.task,pending)
         await worker.task
 
+    async def test_completed_plan_is_replaced_after_polling_pauses_for_room_exit(self):
+        worker=FrontierWorker(profile())
+        worker.poll(room(True),POSE,1,10.,fixtures.RUN,30.,1.)
+        old_task=worker.task
+        await old_task
+        worker.invalidate_plan()
+
+        result,error=worker.poll(room(True),POSE,2,18.,fixtures.RUN,38.,1.6)
+
+        self.assertIsNone(result)
+        self.assertIsNone(error)
+        self.assertIsNot(worker.task,old_task)
+        self.assertEqual(worker.pending_revision,2)
+        await worker.task
+
     async def test_map_flicker_does_not_restart_the_stationary_wait_timer(self):
         worker=FrontierWorker(profile());worker.tracker.progress_signature='one'
         self.assertFalse(worker.no_progress(100.,True))
@@ -345,6 +360,20 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(nav.target);self.assertIsNone(nav.side);self.assertTrue(nav.side_pending)
         nav.adapter.stop.assert_awaited_once()
         self.assertEqual(nav.exploration.exclude_goal.call_args.kwargs,dict(ttl=20.,radius=.25))
+
+    async def test_stationary_goal_with_fresh_near_zero_odometry_replans_after_two_seconds(self):
+        nav=self.navigator()
+        modules={'geometry_msgs.msg':NS(PoseStamped=Mock()),'nav2_msgs.action':NS(NavigateToPose=Mock())}
+        with patch.dict(sys.modules,modules):
+            for now in (1.,2.9):
+                nav.adapter.odom_twist_sample=((0.,0.,0.),now)
+                _,reason=await nav.tick({},POSE,now)
+                self.assertEqual(reason,'FOLLOW_FRONTIER_NAV2')
+            nav.adapter.odom_twist_sample=((0.,0.,0.),3.)
+            velocity,reason=await nav.tick({},POSE,3.)
+
+        self.assertEqual((velocity,reason),((0.,0.,0.),'REPLANNING_STATIONARY_FRONTIER'))
+        nav.adapter.stop.assert_awaited_once()
 
     async def test_real_translation_retains_a_route_around_a_wall(self):
         nav=self.navigator();pose={**POSE,'x_m':POSE['x_m']-.1}

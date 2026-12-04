@@ -44,7 +44,7 @@ class StepWorker:
     def advertised_capabilities(self):
         from .staff_qr import CAPABILITIES
         values=[value for value in self.hardware['capabilities']
-                if value not in CAPABILITIES and value not in (COMMISSIONING_UNLOCK_CAPABILITY, 'PATROL_FALL', 'continuous-fall-v1', 'continuous-restricted-v1', 'staff-face-verify-v1', 'fall-observation-v1', 'group-path-budget-v1')]
+                if value not in CAPABILITIES and value not in (COMMISSIONING_UNLOCK_CAPABILITY, 'PATROL_FALL', 'continuous-fall-v1', 'continuous-restricted-v1', 'staff-face-verify-v1', 'fall-observation-v1', 'group-path-budget-v1', 'patrol-fall-short-v1')]
         if self.cfg.get('allow_commissioning_unlock') is True:
             values.append(COMMISSIONING_UNLOCK_CAPABILITY)
         if self.cfg.get('navigation_session') and 'MOVE' in self.cfg.get('enabled_step_types',[]) and 'move-start-commit-v1' not in values:
@@ -60,7 +60,7 @@ class StepWorker:
         if observer is not None:
             values.append('PATROL_FALL')
             if observer.config.get('mode') == 'CONTINUOUS':
-                values.append('continuous-fall-v1')
+                values.extend(('continuous-fall-v1', 'patrol-fall-short-v1'))
                 if observer.config.get('observation_pause_enabled', True):
                     values.append('fall-observation-v1')
                 if getattr(observer,'restricted_enabled',False):values.append('continuous-restricted-v1')

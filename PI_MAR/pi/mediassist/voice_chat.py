@@ -666,8 +666,20 @@ async def wait_for_wake(worker,ai):
     mode=settings.get('mode','serial')
     if mode=='serial':return await wait_wake(ai.config.get('wake_serial','/dev/wonderecho'))
     if mode!='local_ai':raise StepError('VOICE_WAKE_MODE_INVALID')
-    from .voice_wake import wait_phrase
-    await wait_phrase(SpeechPlayer(worker['speech']),ai,settings)
+    from .voice_wake import WakeSegmenter,wait_phrase
+    segmenter = None
+    if worker.get('navigation_session') and worker.get('voice_chat', {}).get('enabled'):
+        from .voice_runtime import StateReader
+        reader = StateReader(worker)
+
+        def patrol_busy():
+            # The managed listener already checks patrol admission with BE.
+            # Sample local worker state only at candidate window boundaries.
+            state = reader.read()
+            return state.get('connected') and state.get('status') == 'BUSY'
+
+        segmenter = WakeSegmenter(settings, patrol_busy=patrol_busy)
+    await wait_phrase(SpeechPlayer(worker['speech']),ai,settings,segmenter)
 
 
 @contextmanager

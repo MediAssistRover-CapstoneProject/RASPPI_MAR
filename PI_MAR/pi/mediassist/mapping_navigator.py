@@ -11,6 +11,25 @@ def frontier_replan_delay(cfg):
     return max(1.5,cfg.get('frontier_blocked_replan_sec',1.5))
 
 
+def frontier_is_observed(snapshot, anchor):
+    """Require a known patch around the old frontier, including the far side."""
+    ox,oy,yaw=snapshot['origin']
+    dx,dy=anchor[0]-ox,anchor[1]-oy
+    cell=snapshot['resolution']
+    u=(math.cos(yaw)*dx+math.sin(yaw)*dy)/cell
+    v=(-math.sin(yaw)*dx+math.cos(yaw)*dy)/cell
+    margin=.25/cell
+    left,right=math.floor(u-margin),math.floor(u+margin)
+    bottom,top=math.floor(v-margin),math.floor(v+margin)
+    width,height=snapshot['width'],snapshot['height']
+    if not (0<=left<=right<width and 0<=bottom<=top<height):
+        return False
+    data=snapshot['data']
+    return all(value<=25 or 65<=value<=100
+               for row in range(bottom,top+1)
+               for value in data[row*width+left:row*width+right+1])
+
+
 def translation_sweep_clear(snapshot,pose,view,footprint,margin,translation,zones=None):
     """Check a short fixed-yaw segment against observed grid and raw scan."""
     points=view.get('obstacle_points')
@@ -89,23 +108,197 @@ class MappingNavigator:
         self.best_distance=math.inf;self.progress_at=0.;self.velocity_missing_at=None;self.progress_pose=None
         self.path=();self.side=None;self.side_pending=False;self.side_attempts=[];self.side_run=None
         self.velocity_blocked_at=None
+        self.stationary_at = None
         self.side_progress=None
         self.observation=None;self.observation_attempts=[];self.observation_failure=None
         self.lidar_reactive=None
         self.recovery_wait_at=None;self.recovery_reason=None
+        self.retarget_evidence = None
+        self.retarget_after = 0.
+        self.trail_session = None
+        self.trail = []
+        self.egress = None
+        self.egress_retry_at = 0.
+        self.rotation_sample = None
+
+    def record_trail(self, session, pose, now):
+        """Record actual travel within a single SLAM graph."""
+        if self.trail_session != session:
+            self.trail_session = session
+            self.trail.clear()
+            self.egress_retry_at = 0.
+        if self.egress is not None:
+            return
+        odom = getattr(self.adapter,'odom_pose_sample',None)
+        if not odom or not -.05 <= now-odom[1] <= .35:
+            return
+        point = (pose['x_m'],pose['y_m'])
+        odom_point = tuple(odom[0][:2])
+        if self.trail:
+            last,last_odom = self.trail[-1]
+            step = math.dist(last,point)
+            if step < .075:
+                return
+            if step > .24 or abs(step-math.dist(last_odom,odom_point)) > .055:
+                self.trail.clear()
+            else:
+                # Trim small loops when exploration comes back to a recent point.
+                for index in range(len(self.trail)-2,max(-1,len(self.trail)-12),-1):
+                    if math.dist(self.trail[index][0],point) < .055:
+                        del self.trail[index+1:]
+                        return
+        self.trail.append((point,odom_point))
+        del self.trail[:-64]
+
+    def try_trail_escape(self, pose, now, snapshot, view, odom):
+        if now < self.egress_retry_at or len(self.trail) < 4:
+            return False
+        origin = point = (pose['x_m'],pose['y_m'])
+        targets = []
+        total = 0.
+        for previous,_ in reversed(self.trail):
+            segment = math.dist(point,previous)
+            if segment < .035:
+                continue
+            if segment > .19 or total+segment > .80:
+                break
+            targets.append(previous)
+            point = previous
+            total += segment
+        if total < .24 or math.dist(origin,targets[-1]) < .22:
+            return False
+        self.egress = dict(targets=targets,yaw=pose['yaw_rad'],map_origin=origin,odom_origin=odom,
+                           started=now,progress_at=now,progress_origin=origin)
+        if not any(self.trail_velocity(pose,now,snapshot,view)):
+            return False
+        self.egress_retry_at = now+22.
+        return True
+
+    def trail_velocity(self, pose, now, snapshot, view):
+        state = self.egress
+        def stop(reason):
+            self.egress = None
+            self.recovery_reason = reason
+            return 0.,0.,0.
+        cfg = self.exploration.cfg
+        odom = getattr(self.adapter,'odom_pose_sample',None)
+        if (not odom or not -.05<=now-odom[1]<=.35 or getattr(self.adapter,'motion_uncertain',False)
+                or not view or not view.get('valid') or view.get('nearest_lidar_m',0.)<=cfg['lidar_stop_distance_m']):
+            return stop('ROOM_EXIT_SENSORS_NOT_READY')
+        point = (pose['x_m'],pose['y_m'])
+        delta = tuple(v-o for v,o in zip(point,state['map_origin']))
+        odom_delta = tuple(v-o for v,o in zip(odom[0][:2],state['odom_origin'][:2]))
+        rotation = state['yaw']-state['odom_origin'][2]
+        c,s = math.cos(rotation),math.sin(rotation)
+        expected = (c*odom_delta[0]-s*odom_delta[1],s*odom_delta[0]+c*odom_delta[1])
+        if (math.dist(delta,expected) > .055
+                or abs(math.remainder(pose['yaw_rad']-state['yaw'],math.tau)) > .10
+                or abs(math.remainder(odom[0][2]-state['odom_origin'][2],math.tau)) > .10):
+            return stop('ROOM_EXIT_POSE_CHANGED')
+        if now-state['started'] > 18.:
+            return stop('ROOM_EXIT_TIME_LIMIT')
+        if math.dist(point,state['progress_origin']) >= .015:
+            state['progress_at'] = now
+            state['progress_origin'] = point
+        elif now-state['progress_at'] > 1.5:
+            return stop('ROOM_EXIT_NO_PROGRESS')
+        targets = state['targets']
+        while targets and math.dist(point,targets[0]) <= .028:
+            targets.pop(0)
+        if not targets:
+            return stop('ROOM_EXIT_REPLAN')
+        motion = self.adapter.cfg['motion']
+        c,s = math.cos(pose['yaw_rad']),math.sin(pose['yaw_rad'])
+        velocity = None
+        for dest in targets:
+            dx,dy = dest[0]-point[0],dest[1]-point[1]
+            distance = math.hypot(dx,dy)
+            if distance > .19 or distance <= .028:
+                break
+            a,b = c*dx+s*dy,-s*dx+c*dy
+            length = min(.15,distance)
+            if (a < 0. and not (motion.get('allow_reverse') and cfg.get('reverse_enabled'))
+                    or abs(b) > .001 and not motion.get('allow_strafe')):
+                break
+            if not translation_sweep_clear(snapshot,pose,view,cfg['footprint'],cfg['stop_margin_m'],
+                                           (a*length/distance,b*length/distance),getattr(self.adapter,'zones',None)):
+                break
+            speed_cap=.10 if distance>=.15 and view.get('rotation_clear') else .08
+            speed = min(speed_cap,cfg['speed_mps'],max(.02,distance*.9))
+            if a < 0.:
+                speed = min(speed,cfg.get('max_reverse_mps',.10)*distance/-a,
+                            motion.get('max_reverse_speed_mps',.10)*distance/-a)
+            velocity = (speed*a/distance,speed*b/distance,0.)
+        if velocity is None:
+            return stop('ROOM_EXIT_TRAIL_BLOCKED')
+        self.recovery_reason = 'MAPPING_FOLLOW_EXIT_TRAIL'
+        return velocity
+
+    def rotation_oscillating(self, velocity, pose, now, replan_after):
+        x,y,yaw = velocity
+        if math.hypot(x,y) >= .03:
+            self.rotation_sample = None
+            return False
+        if abs(yaw) < .10:
+            return False
+        sign = 1 if yaw>0 else -1
+        point = (pose['x_m'],pose['y_m'])
+        sample = self.rotation_sample
+        if sample is None or math.dist(point,sample[0]) >= .04:
+            self.rotation_sample = (point,now,sign,0)
+            return False
+        origin,start,last,flips = sample
+        flips += sign != last
+        self.rotation_sample = (origin,start,sign,flips)
+        return flips >= 2 and now-start >= replan_after
+
     @property
-    def active(self):return self.target is not None or self.side is not None or self.side_pending or self.observation is not None
+    def active(self):return self.target is not None or self.side is not None or self.side_pending or self.observation is not None or self.egress is not None
     async def stop(self):
-        manual_active=self.side is not None or self.observation is not None
+        manual_active=self.side is not None or self.observation is not None or self.egress is not None
+        self.egress=None
+        self.rotation_sample=None
         self.side=None;self.side_pending=False
         self.side_progress=None
         self.observation=None
         self.velocity_blocked_at=None
+        self.stationary_at = None
         self.recovery_wait_at=None;self.recovery_reason=None
+        self.retarget_evidence = None
         if self.target is None and not manual_active:return
         try:
             if not await self.adapter.stop():raise StepError('GOAL_STOP_UNCONFIRMED')
         finally:self.target=None;self.result=None
+
+    async def retarget_observed(self, plan, snapshot, pose, now):
+        """Retire an en-route frontier only after two distinct map revisions agree."""
+        target = self.target
+        goal = plan.get('goal') or {}
+        anchor = target.get('frontier_anchor') if target else None
+        alternative = goal.get('frontier_anchor')
+        revision = self.exploration.observed_revision
+        point = (pose['x_m'], pose['y_m'])
+        if (anchor is None or alternative is None or revision is None or now < self.retarget_after
+                or now-self.started < 3. or self.result is None or self.result.done()
+                or math.dist(point, (target['x_m'],target['y_m'])) < .40
+                or math.dist(anchor, alternative) < .50
+                or plan.get('seed_obstacle_clearance_m',0.) < plan.get('clearance_radius_m',.25)+.07
+                or plan.get('seed_unknown_clearance_m',0.) < plan.get('body_radius_m',.21)+.05):
+            self.retarget_evidence = None
+            return False
+        previous = self.retarget_evidence
+        if previous and revision == previous[0]:
+            return False
+        if not frontier_is_observed(snapshot, anchor):
+            self.retarget_evidence = None
+            return False
+        self.retarget_evidence = (revision, alternative)
+        if not previous or math.dist(previous[1],alternative) > .40:
+            return False
+        await self.stop()
+        self.exploration.exclude_goal(target,now,ttl=8.,radius=.20)
+        self.retarget_after = now+5.
+        return True
 
     def note_velocity_limit(self,requested,applied,now):
         """A blocked translation replans; an ordinary in-place alignment does not."""
@@ -124,7 +317,7 @@ class MappingNavigator:
         if self.side_run!=run:
             self.side_run=run;self.side_attempts=[];self.observation_attempts=[];self.observation_failure=None
             self.recovery_wait_at=None
-        if self.target is not None or self.side is not None or self.observation is not None:return
+        if self.target is not None or self.side is not None or self.observation is not None or self.egress is not None:return
         self.side_attempts=[p for p in self.side_attempts if now-p[2]<30.]
         x,y,yaw=pose['x_m'],pose['y_m'],pose['yaw_rad']
         odom=getattr(self.adapter,'odom_pose_sample',None)
@@ -141,6 +334,8 @@ class MappingNavigator:
         if (not view or not view.get('valid')
                 or view.get('nearest_lidar_m',0.)<=cfg['lidar_stop_distance_m']):
             self.recovery_reason='RECOVERY_SCAN_NOT_READY';return
+        if self.try_trail_escape(pose,now,snapshot,view,odom[0]):
+            return
         point=None
         if self.path:
             nearest=min(range(len(self.path)),key=lambda i:math.hypot(x-self.path[i][0],y-self.path[i][1]))
@@ -272,6 +467,7 @@ class MappingNavigator:
         return 0.,0.,sign*rate
 
     def sideways_velocity(self,pose,now,snapshot,view):
+        if self.egress is not None:return self.trail_velocity(pose,now,snapshot,view)
         if self.observation is not None:return self.observation_velocity(pose,now,snapshot,view)
         if self.side is None:return 0.,0.,0.
         started,origin,odom_origin,translation=self.side
@@ -314,6 +510,7 @@ class MappingNavigator:
         speed=min(speed_cap,max(.02,remaining))
         return ux*speed,uy*speed,0.
     async def tick(self,plan,pose,now):
+        returning = plan.get('reason') == 'RETURNING_TO_START'
         from geometry_msgs.msg import PoseStamped
         from nav2_msgs.action import NavigateToPose
         if self.result is not None and self.result.done():
@@ -321,6 +518,10 @@ class MappingNavigator:
             if not await self.adapter.stop():raise StepError('GOAL_STOP_UNCONFIRMED')
             self.target=None;self.result=None
             self.velocity_blocked_at=None
+            self.stationary_at = None
+            self.rotation_sample=None
+            if returning:
+                return (0.,0.,0.), 'RETURN_FINISHED' if terminal.status==4 else 'RETURN_ROUTE_UNAVAILABLE'
             self.exploration.exclude_goal(target,now,ttl=5. if terminal.status==4 else 20.,
                                           radius=.12 if terminal.status==4 else .25)
             self.side_pending=terminal.status==6
@@ -370,10 +571,33 @@ class MappingNavigator:
             return (0.,0.,0.),'REPLANNING_STALLED_FRONTIER'
         velocity,fresh=self.adapter.navigation_velocity()
         if not fresh:
+            self.rotation_sample=None
+            self.stationary_at = None
             if self.velocity_missing_at is None:self.velocity_missing_at=now
             if now-self.velocity_missing_at>3. and now-self.started>5.:
                 target=dict(self.target);await self.stop();self.exploration.exclude_goal(target,now,ttl=20.,radius=.25)
                 return (0.,0.,0.),'REPLANNING_STALE_NAV2'
             return (0.,0.,0.),'WAITING_FOR_NAV2_VELOCITY'
         self.velocity_missing_at=None
-        return velocity,'FOLLOW_FRONTIER_NAV2' if fresh else 'WAITING_FOR_NAV2_VELOCITY'
+        odom = getattr(self.adapter, 'odom_twist_sample', None)
+        replan_after = cfg.get('frontier_stationary_replan_sec', 2.)
+        stationary = (not returning and not moved and max(map(abs, velocity)) <= .005
+                      and odom is not None and -.05 <= now - odom[1] <= .35
+                      and max(map(abs, odom[0])) <= .01)
+        if stationary:
+            if self.stationary_at is None:
+                self.stationary_at = now
+            elif now - self.stationary_at >= replan_after:
+                target = dict(self.target)
+                await self.stop()
+                self.exploration.exclude_goal(target, now, ttl=10., radius=.15)
+                return (0.,0.,0.),'REPLANNING_STATIONARY_FRONTIER'
+        else:
+            self.stationary_at = None
+        if not returning and len(self.trail)>=4 and self.rotation_oscillating(velocity,pose,now,replan_after):
+            target=dict(self.target)
+            await self.stop()
+            self.exploration.exclude_goal(target,now,ttl=20.,radius=.25)
+            self.side_pending=True
+            return (0.,0.,0.),'REPLANNING_ROTATION_OSCILLATION'
+        return velocity,'FOLLOW_FRONTIER_NAV2'

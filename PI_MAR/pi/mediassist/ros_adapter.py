@@ -372,10 +372,13 @@ class RosAdapter(CargoRecovery):
             transform = self.tf_buffer.lookup_transform(self.cfg["ros"]["map_frame"], self.cfg["ros"]["base_frame"], Time())
             t, q = transform.transform.translation, transform.transform.rotation
             age = (self.node.get_clock().now().nanoseconds - Time.from_msg(transform.header.stamp).nanoseconds) / 1e9
+            reason = 'FUTURE_STAMP' if age < 0 else 'STALE_STAMP' if age > 1. else 'READY'
+            self.raw_map_tf_diagnostic = {'reason': reason, 'age_sec': round(age, 4)}
             data["map_pose"] = {"value": {"map_id": self.cfg["map_id"], "x_m": t.x, "y_m": t.y,
                                           "yaw_rad": math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))},
                                 "age_sec": max(0.0, age), "fresh": 0 <= age <= 1.0}
-        except Exception:
+        except Exception as error:
+            self.raw_map_tf_diagnostic = {'reason': type(error).__name__}
             data["map_pose"] = {"value": None, "age_sec": None, "fresh": False}
         self.raw_map_tf_fresh=data["map_pose"]["fresh"]
         if getattr(self,'localization_required',False):

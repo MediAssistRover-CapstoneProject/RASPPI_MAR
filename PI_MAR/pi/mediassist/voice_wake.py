@@ -44,7 +44,7 @@ class WakeSegmenter:
     A single mono channel cannot identify or isolate the loudest speaker. The
     energy margin only prefers speech that stands out from the ambient noise.
     """
-    def __init__(self, settings, detector=None):
+    def __init__(self, settings, detector=None, *, patrol_busy=None):
         self.minimum = settings.get('vad_threshold', .004)
         silence = settings.get('silence_sec', .65)
         seconds = settings.get('max_seconds', 4)
@@ -52,12 +52,14 @@ class WakeSegmenter:
         mode = settings.get('vad_mode', 2)
         filtered=settings.get('noise_filter_enabled',True)
         cutoff=settings.get('highpass_hz',70)
+        window = settings.get('patrol_window_sec', 1.5)
         if (not self.valid_number(self.minimum, .002, .1)
                 or not self.valid_number(silence, .3, 1)
                 or type(seconds) is not int or not 2 <= seconds <= 4
                 or not self.valid_number(margin, 3, 20)
                 or type(mode) is not int or not 0 <= mode <= 3
-                or type(filtered) is not bool or not self.valid_number(cutoff,40,150)):
+                or type(filtered) is not bool or not self.valid_number(cutoff,40,150)
+                or not self.valid_number(window, .9, 1.8)):
             raise StepError('VOICE_WAKE_CONFIG_INVALID')
         if detector is None:
             try:
@@ -70,6 +72,9 @@ class WakeSegmenter:
         self.margin = 10 ** (margin / 20)
         self.silence_frames = math.ceil(silence / FRAME_SECONDS)
         self.frame_limit = int(seconds / FRAME_SECONDS)
+        self.patrol_busy = patrol_busy
+        self.window_frames = round(window / FRAME_SECONDS)
+        self.second_window_end = min(self.window_frames + self.window_frames // 2, self.frame_limit - 1)
         self.noise = deque(maxlen=67)
         self.noise_floor = self.minimum / self.margin
         self.last_report = 0.
@@ -88,7 +93,8 @@ class WakeSegmenter:
         self.frames = []
         self.voiced = self.quiet = self.clipped = 0
         self.peak = 0.
-        self.overlong = False
+        self.wait_for_quiet = False
+        self.first_window_voiced = None
 
     def push(self, frame):
         if len(frame) != FRAME_BYTES:
@@ -112,7 +118,7 @@ class WakeSegmenter:
         release = max(self.minimum * .75, self.noise_floor * 1.25)
         active = speech and level >= (release if self.frames else threshold)
         self.quiet = 0 if active else self.quiet + 1
-        if self.overlong:
+        if self.wait_for_quiet:
             if self.quiet >= self.silence_frames:
                 self.reset()
             self.report('WAIT_QUIET', threshold)
@@ -138,15 +144,33 @@ class WakeSegmenter:
             self.counts['overlong'] += 1
             self.report('TOO_LONG', threshold, force=True)
             self.frames.clear()
-            self.overlong = True
+            self.wait_for_quiet = True
         elif self.quiet >= self.silence_frames:
-            if self.voiced >= 6:
+            if self.voiced < 6:
+                self.counts['short'] += 1
+            elif self.first_window_voiced is None or self.voiced - self.first_window_voiced >= 4:
                 pcm = b''.join(self.frames)
                 self.report('CANDIDATE', threshold, force=True)
                 self.reset()
                 return pcm
-            self.counts['short'] += 1
             self.reset()
+        elif (len(self.frames) == self.window_frames and self.voiced >= 6
+              and self.patrol_busy is not None and self.patrol_busy()):
+            self.first_window_voiced = self.voiced
+            self.report('PATROL_WINDOW_1', threshold, force=True)
+            return b''.join(self.frames)
+        elif (len(self.frames) >= self.second_window_end and self.first_window_voiced is not None
+              and active and self.voiced - self.first_window_voiced >= 6):
+            # A short pause at the earliest retry must not consume the second
+            # attempt. Send the latest speech window once speech resumes.
+            if not self.patrol_busy():
+                self.first_window_voiced = None
+                return None
+            pcm = b''.join(self.frames[-self.window_frames:])
+            self.report('PATROL_WINDOW_2', threshold, force=True)
+            self.frames.clear()
+            self.wait_for_quiet = True
+            return pcm
         return None
 
     def report(self, state, threshold, force=False):
@@ -196,11 +220,12 @@ async def capture_phrase(player, settings, segmenter=None):
                 segmenter.reset()
 
 
-async def wait_phrase(player,ai,settings):
+async def wait_phrase(player,ai,settings,segmenter=None):
     phrase = settings.get('phrase', 'M A')
     if not isinstance(phrase, str) or not 1 <= len(phrase.strip()) <= 80:
         raise StepError('VOICE_WAKE_CONFIG_INVALID')
-    segmenter = WakeSegmenter(settings)
+    if segmenter is None:
+        segmenter = WakeSegmenter(settings)
     max_age=settings.get('candidate_max_age_sec',2.5)
     if not WakeSegmenter.valid_number(max_age,.5,5):
         raise StepError('VOICE_WAKE_CONFIG_INVALID')

@@ -24,6 +24,21 @@ def evidence(seq=1):
                 amcl_pose=dict(x_m=0.,y_m=0.,yaw_rad=0.),scan_match=.9,known_fraction=.9,valid_beams=100,scan_sequence=seq,particle_support=.95)
 
 class LocalizationTests(unittest.TestCase):
+    def test_configured_forty_percent_still_requires_fresh_tf_and_clear_footprint(self):
+        settings = configuration({**cfg(), 'min_scan_match': .4, 'tracking_min_scan_match': .4})
+        gate = QualityGate(settings)
+        for seq in range(8):
+            result = gate.update(seq * .5, {**evidence(seq), 'scan_match': .4})
+        self.assertTrue(result['ready'])
+        for change, reason in (
+            ({'tf_fresh': False}, 'TF_NOT_READY'),
+            ({'body_clear': False}, 'LOCALIZATION_FOOTPRINT_NOT_CLEAR'),
+            ({'scan_match': .39}, 'SCAN_MATCH_LOW'),
+        ):
+            result = gate.update(4., {**evidence(8), 'scan_match': .4, **change})
+            self.assertFalse(result['ready'])
+            self.assertIn(reason, result['reasons'])
+
     def test_confident_scan_match_cannot_accept_body_inside_wall_or_unknown(self):
         from mediassist.footprint import body_clear
         grid=dict(width=40,height=40,resolution=.025,origin=[0.,0.,0.],data=[0]*1600)

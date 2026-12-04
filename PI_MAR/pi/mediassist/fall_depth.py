@@ -132,7 +132,8 @@ def measure_person(pair, keypoints, config, diagnostics=None):
     return camera_points, skew_ns
 
 
-def project_person(measurement, transform, floor_z, *, end_on=False, max_height=.30, diagnostics=None, hip_midpoint=False):
+def project_person(measurement, transform, floor_z, *, end_on=False, max_height=.30,
+                   diagnostics=None, hip_midpoint=False, allow_below_floor_estimate=False):
     def unavailable(reason):
         if diagnostics is not None:diagnostics['reason']=reason
         return None
@@ -143,8 +144,16 @@ def project_person(measurement, transform, floor_z, *, end_on=False, max_height=
     if span > (1.2 if end_on else .85) or abs(camera_points[0][2] - camera_points[1][2]) > (1.2 if end_on else .65):
         return unavailable('DEPTH_BODY_SPAN_INVALID')
     heights = (hip[2] - floor_z, support[2] - floor_z)
-    if min(heights) < -.15:
-        return unavailable('DEPTH_BELOW_FLOOR')
+    below_floor = min(heights) < -.15
+    if below_floor:
+        if diagnostics is not None:
+            diagnostics['anchor_heights_m'] = [round(float(value), 3) for value in heights]
+            diagnostics['anchor_optical_depths_m'] = [round(float(point[2]), 3) for point in camera_points]
+            diagnostics['anchor_horizontal_ranges_m'] = [round(math.hypot(*(point - offset)[:2]), 3) for point in (hip, support)]
+        # Retain a horizontal estimate when both anchors agree despite a low vertical projection.
+        if (not allow_below_floor_estimate or end_on or min(heights) < -.45
+                or abs(heights[0] - heights[1]) > .22):
+            return unavailable('DEPTH_BELOW_FLOOR')
     if end_on:
         if span < .25:return unavailable('DEPTH_BODY_SPAN_INVALID')
         if abs(heights[0]-heights[1]) > .18 or max(heights) > max_height:
@@ -152,12 +161,15 @@ def project_person(measurement, transform, floor_z, *, end_on=False, max_height=
     # Two hips locate the pelvis midpoint; hip+knee/ankle keeps the hip as the
     # location anchor. Both original heights still corroborate floor proximity.
     # Preserve a reliable above-floor measurement so callers can reject it.
-    height_m = max(heights)
+    height_m = min(heights) if below_floor else max(heights)
     location=(hip+support)/2 if hip_midpoint and not end_on else hip
     optical_depth=(camera_points[0][2]+camera_points[1][2])/2 if hip_midpoint and not end_on else camera_points[0][2]
-    return dict(xM=round(float(location[0]), 4), yM=round(float(location[1]), 4),
-                rangeM=round(float(optical_depth), 4),
-                depthSkewMs=round(skew_ns / 1e6, 3), floorHeightM=round(float(height_m), 4))
+    position = dict(xM=round(float(location[0]), 4), yM=round(float(location[1]), 4),
+                    rangeM=round(float(optical_depth), 4),
+                    depthSkewMs=round(skew_ns / 1e6, 3), floorHeightM=round(float(height_m), 4))
+    if below_floor:
+        position['belowFloorEstimate'] = True
+    return position
 
 
 def project_ground(measurement, transform, floor_z):

@@ -30,6 +30,53 @@ class NavigatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(velocity,(0.,0.,0.));self.assertEqual(reason,'OBSERVING_FRONTIER');self.assertFalse(self.navigator.active)
         self.adapter.stop.assert_awaited_once();self.exploration.exclude_goal.assert_called_once()
         self.assertEqual(self.exploration.exclude_goal.call_args.kwargs['radius'],.12)
+    async def test_observed_frontier_needs_two_revisions_and_clear_room_before_atomic_handoff(self):
+        self.plan['goal']['frontier_anchor']=(1.,0.)
+        alternative=dict(goal=dict(x_m=0.,y_m=1.,yaw_rad=1.,frontier_anchor=(0.,1.2)),
+                         seed_obstacle_clearance_m=.7,seed_unknown_clearance_m=.7)
+        with patch.dict(sys.modules,self.modules):
+            await self.navigator.tick(self.plan,self.pose,10.)
+        snapshot=dict(width=100,height=100,resolution=.025,origin=[-.5,-1.25,0.],data=bytes(10000))
+        self.exploration.observed_revision=1
+        self.assertFalse(await self.navigator.retarget_observed(alternative,snapshot,self.pose,13.))
+        self.assertFalse(await self.navigator.retarget_observed(alternative,snapshot,self.pose,13.9))
+        self.adapter.stop.assert_not_awaited()
+        self.exploration.observed_revision=2
+        narrow={**alternative,'seed_obstacle_clearance_m':.2}
+        self.assertFalse(await self.navigator.retarget_observed(narrow,snapshot,self.pose,14.))
+        self.assertFalse(await self.navigator.retarget_observed(alternative,snapshot,self.pose,14.))
+        self.exploration.observed_revision=3
+        self.assertTrue(await self.navigator.retarget_observed(alternative,snapshot,self.pose,15.))
+        self.adapter.stop.assert_awaited_once()
+        self.adapter.nav.send_goal_async.assert_called_once()
+        self.assertFalse(self.navigator.active)
+        self.exploration.exclude_goal.assert_called_once()
+
+    async def test_observed_frontier_keeps_goal_if_nearby_patch_still_unknown(self):
+        self.plan['goal']['frontier_anchor']=(1.,0.)
+        alternative=dict(goal=dict(x_m=0.,y_m=1.,yaw_rad=1.,frontier_anchor=(0.,1.2)),
+                         seed_obstacle_clearance_m=.7,seed_unknown_clearance_m=.7)
+        with patch.dict(sys.modules,self.modules):
+            await self.navigator.tick(self.plan,self.pose,10.)
+        raw=bytearray(10000)
+        raw[50*100+60]=255
+        snapshot=dict(width=100,height=100,resolution=.025,origin=[-.5,-1.25,0.],data=bytes(raw))
+        for revision in (1,2,3):
+            self.exploration.observed_revision=revision
+            self.assertFalse(await self.navigator.retarget_observed(alternative,snapshot,self.pose,13.+revision))
+        self.adapter.stop.assert_not_awaited()
+
+    async def test_return_action_waits_for_confirmed_stop_without_frontier_recovery(self):
+        return_plan={**self.plan,'reason':'RETURNING_TO_START'}
+        with patch.dict(sys.modules,self.modules):
+            await self.navigator.tick(return_plan,self.pose,10.)
+            self.result.set_result(N(status=6))
+            velocity,reason=await self.navigator.tick(return_plan,self.pose,11.)
+        self.assertEqual((velocity,reason),((0.,0.,0.),'RETURN_ROUTE_UNAVAILABLE'))
+        self.adapter.stop.assert_awaited_once()
+        self.exploration.exclude_goal.assert_not_called()
+        self.assertFalse(self.navigator.active)
+
     async def test_near_viewpoint_does_not_blacklist_small_initial_map(self):
         from mediassist.frontier_mapping import plan
         w=40;raw=bytearray([255]*(w*w))
@@ -54,6 +101,87 @@ class NavigatorTests(unittest.IsolatedAsyncioTestCase):
             _,reason=await self.navigator.tick(next_plan,pose,11.)
         self.assertEqual(reason,'FOLLOW_FRONTIER_NAV2')
         self.adapter.nav.send_goal_async.assert_called_once()
+
+    def room_exit_fixture(self):
+        self.exploration.cfg = dict(vehicle='rigid',footprint=dict(front=.10,rear=.18,left=.086,right=.086),
+            stop_margin_m=.01,speed_mps=.20,reverse_enabled=True,max_reverse_mps=.20,lidar_stop_distance_m=.05)
+        self.adapter.cfg['motion']=dict(chassis_model='MENTORPI_M1_MECANUM',allow_strafe=True,
+                                        allow_reverse=True,max_reverse_speed_mps=.20)
+        width=100
+        cells=bytearray(width*width)
+        # Wall at x=0.40 with an opening about 30 cm wide around the route.
+        for y in range(width):
+            if not 32<=y<48:
+                cells[y*width+32]=100
+        snapshot=dict(width=width,height=width,resolution=.025,origin=(-.4,-1.,0.),data=bytes(cells))
+        view=dict(valid=True,nearest_lidar_m=1.,obstacle_points=[])
+        for index in range(10):
+            x=index*.08
+            self.adapter.odom_pose_sample=((x,0.,0.),10.+index)
+            self.navigator.record_trail('scan-session',dict(x_m=x,y_m=0.,yaw_rad=0.),10.+index)
+        return snapshot,view
+
+    def test_trail_escape_crosses_door_in_one_recovery_then_replans(self):
+        snapshot,view = self.room_exit_fixture()
+        self.adapter.odom_twist_sample=((0.,0.,0.),19.)
+        self.navigator.start_sideways('run',{**self.pose,'x_m':.72},19.,snapshot,view,dict(age_sec=.01,value=0.))
+        self.assertIsNotNone(self.navigator.egress)
+        for idx in range(10):
+            x=.72-.08*idx
+            self.adapter.odom_pose_sample=((x,0.,0.),19.+idx)
+            velocity=self.navigator.sideways_velocity({**self.pose,'x_m':x},19.+idx,snapshot,view)
+            if idx<9:
+                self.assertLess(velocity[0],0.)
+                self.assertGreaterEqual(velocity[0],-.08)
+                self.assertEqual(velocity[1:],(0.,0.))
+            else:
+                self.assertEqual(velocity,(0.,0.,0.))
+        self.assertIsNone(self.navigator.egress)
+        self.assertEqual(self.navigator.recovery_reason,'ROOM_EXIT_REPLAN')
+
+    def test_trail_escape_uses_available_speed_only_with_room_and_zero_yaw(self):
+        snapshot,view=self.room_exit_fixture()
+        pose={**self.pose,'x_m':.72}
+        self.assertTrue(self.navigator.try_trail_escape(pose,19.,snapshot,view,(.72,0.,0.)))
+        self.assertEqual(self.navigator.trail_velocity(pose,19.,snapshot,view),(-.08,0.,0.))
+        self.assertEqual(self.navigator.trail_velocity(pose,19.,snapshot,{**view,'rotation_clear':True}),(-.10,0.,0.))
+
+    def test_old_route_is_rechecked_when_a_new_obstacle_or_tf_jump_appears(self):
+        for change,reason in ('obstacle','ROOM_EXIT_TRAIL_BLOCKED'),('tf','ROOM_EXIT_POSE_CHANGED'):
+            with self.subTest(change=change):
+                self.navigator.trail=[]
+                self.navigator.egress_retry_at=0.
+                snapshot,view=self.room_exit_fixture()
+                pose={**self.pose,'x_m':.72}
+                self.assertTrue(self.navigator.try_trail_escape(pose,19.,snapshot,view,(.72,0.,0.)))
+                if change=='obstacle':
+                    view={**view,'nearest_lidar_m':.19,'obstacle_points':[(-.19,0.)]}
+                else:
+                    pose={**pose,'y_m':.08}
+                self.assertEqual(self.navigator.trail_velocity(pose,19.1,snapshot,view),(0.,0.,0.))
+                self.assertEqual(self.navigator.recovery_reason,reason)
+
+    async def test_yaw_reversals_with_tiny_drive_commands_trigger_recovery_before_stall(self):
+        self.navigator.trail=[((x,0.),(x,0.)) for x in (.0,.08,.16,.24)]
+        with patch.dict(sys.modules,self.modules):
+            for now,angle in ((10.,.133),(11.,-.133),(11.8,.133)):
+                self.adapter.navigation_velocity.return_value=((-0.022,0.,angle),True)
+                _,reason=await self.navigator.tick(self.plan,self.pose,now)
+                self.assertEqual(reason,'FOLLOW_FRONTIER_NAV2')
+            self.adapter.navigation_velocity.return_value=((-0.022,0.,-.133),True)
+            velocity,reason=await self.navigator.tick(self.plan,self.pose,12.)
+        self.assertEqual((velocity,reason),((0.,0.,0.),'REPLANNING_ROTATION_OSCILLATION'))
+        self.adapter.stop.assert_awaited_once()
+        self.assertTrue(self.navigator.side_pending)
+
+    async def test_single_direction_turn_does_not_trigger_oscillation_replan(self):
+        self.navigator.trail=[((x,0.),(x,0.)) for x in (.0,.08,.16,.24)]
+        self.adapter.navigation_velocity.return_value=((0.,0.,.4),True)
+        with patch.dict(sys.modules,self.modules):
+            for now in (10.,11.,12.,13.,14.):
+                velocity,reason=await self.navigator.tick(self.plan,self.pose,now)
+                self.assertEqual((velocity,reason),((0.,0.,.4),'FOLLOW_FRONTIER_NAV2'))
+        self.adapter.stop.assert_not_awaited()
     async def test_rejected_goal_is_not_replaced_by_reactive_driving(self):
         self.handle.accepted=False
         with patch.dict(sys.modules,self.modules):velocity,reason=await self.navigator.tick(self.plan,self.pose,10.)

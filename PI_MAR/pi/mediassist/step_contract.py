@@ -218,8 +218,11 @@ def validate_step(step, cfg, hardware):
         fall_only = p['sensing_type'] == 'PATROL_FALL'
         if fall_only and (p.get('fall_detection') is not True or 'zone_id' in p):
             raise StepError('PATROL_FALL_PARAMS_INVALID')
+        fall_monitor = cfg['ai'].get('patrol_fall', {})
+        window = p.get('window_sec', 0)
+        minimum_window = 1.5 if fall_only and fall_monitor.get('mode') == 'CONTINUOUS' else 3.
         if p.get('fall_detection') and (not (ai or fall_only) or not cfg.get('navigation_session')
-                or not cfg['ai'].get('patrol_fall', {}).get('enabled') or p.get('window_sec', 0) < 3.):
+                or not fall_monitor.get('enabled') or window < minimum_window):
             raise StepError('PATROL_FALL_NOT_READY')
         if (p['sensing_type'] == 'RESTRICTED_ZONE' and cfg['ai'].get('restricted_zone')
                 and p.get('window_sec', 0) < 1.):
