@@ -20,6 +20,19 @@ from .fall_depth import DepthFrames, configuration as depth_configuration, measu
 from .navigation_session import SessionClient
 
 
+def floor_probe_joints(candidate, person):
+    if not isinstance(person, dict):
+        return False
+    roles = person.get('keypoint_roles')
+    if candidate.get('reason') in ('OCCLUDED_HORIZONTAL_SHIN', 'OCCLUDED_END_ON_SHIN'):
+        return roles == ['knee', 'ankle']
+    if candidate.get('reason') == 'OCCLUDED_UPPER_BODY':
+        return roles == ['shoulder', 'elbow']
+    if candidate.get('reason') == 'OCCLUDED_HEAD_SHOULDER':
+        return roles == ['shoulder', 'head']
+    return candidate.get('reason') == 'END_ON_LOWER_BODY' and roles in (['hip', 'ankle'], ['hip', 'knee'])
+
+
 def configuration(ai, camera):
     config = ai.get('patrol_fall')
     if config is None:
@@ -204,6 +217,7 @@ class PatrolFallObserver:
         from .fall_observation import FallObservation
         self.observation = FallObservation(self)
         self.last_moving_floor = None
+        self.last_stationary_limb = None
 
     def display_overlay(self, result=None, status='OK'):
         """Latest-only ROS metadata. No network await or image conversion here."""
@@ -319,7 +333,7 @@ class PatrolFallObserver:
         floor = result.get('moving_floor_candidate')
         person = floor.get('person') if isinstance(floor, dict) else None
         probe = floor.get('moving_probe') if isinstance(person, dict) else None
-        if (not isinstance(probe, dict) or floor.get('reason') != 'END_ON_LOWER_BODY'
+        if (not isinstance(probe, dict) or not floor_probe_joints(floor, person)
                 or floor.get('ground_confirmation_required') is not True
                 or floor.get('visual_review_eligible') is not False):
             return None
@@ -330,8 +344,7 @@ class PatrolFallObserver:
         track = floor.get('track_id')
         box = bbox(person.get('bbox'))
         if (type(track) is not int or person.get('track_id') != track or box is None
-                or (person.get('image_width'), person.get('image_height')) != size
-                or person.get('keypoint_roles') not in (['hip', 'ankle'], ['hip', 'knee'])):
+                or (person.get('image_width'), person.get('image_height')) != size):
             return None
         base = self.adapter.cfg['ros'].get('base_frame')
         if not isinstance(base, str) or base.rsplit('/', 1)[-1] != 'base_footprint':
@@ -347,6 +360,7 @@ class PatrolFallObserver:
                 return None
             transform = self.adapter.tf_buffer.lookup_transform(base, rgb.header.frame_id, Time.from_msg(rgb.header.stamp))
             position = project_person(measurement, transform.transform, 0., end_on=True,
+                                      limb_roles=person.get('keypoint_roles'),
                                       max_height=depth['end_on_max_height_m'])
         except (TransformException, StepError, ValueError):
             self.observation._count_gate('MOVING_FLOOR_DEPTH_REJECTED')
@@ -359,25 +373,27 @@ class PatrolFallObserver:
         if previous is None or previous[0] != identity or not 0 < captured_mono - previous[1] <= .8:
             self.observation._count_gate('MOVING_FLOOR_AWAITING_SECOND_DEPTH')
             return None
-        return {'version': 1, 'phase': 'OBSERVATION_CANDIDATE', 'reason': 'END_ON_LOWER_BODY',
+        reason = 'END_ON_LOWER_BODY' if floor['reason'] == 'END_ON_LOWER_BODY' else 'PARTIAL_LOW_HORIZONTAL_POSTURE'
+        return {'version': 1, 'phase': 'OBSERVATION_CANDIDATE', 'reason': reason,
                 'track_id': track, 'tracking_revision': identity[1], 'bbox': box,
                 'continuous_duration_sec': probe.get('continuous_duration_sec'), 'visual_quality': probe}
 
     def observation_location(self, pair, result, size, captured_at, revision, moving=False, stationary=True):
         """A depth-only end-on candidate can request review only after 3D proof."""
+        previous_limb = self.last_stationary_limb
+        self.last_stationary_limb = None
         if result.get('suspected_fall'):
             return result, self.patient_location(pair,result,size,captured_at,revision,stationary)
         candidate=result.get('floor_candidate')
         if not isinstance(candidate,dict):return None,None
         self.location_reason='DEPTH_FLOOR_CANDIDATE_INVALID'
-        if (candidate.get('reason')!='END_ON_LOWER_BODY'
-                or candidate.get('ground_confirmation_required') is not True
+        if (candidate.get('ground_confirmation_required') is not True
                 or candidate.get('visual_review_eligible') is not False):return None,None
         confidence=candidate.get('confidence');person=candidate.get('person');algorithm=result.get('algorithm')
         if (type(confidence) not in (int,float) or not math.isfinite(confidence) or not 0<=confidence<=1
                 or not isinstance(algorithm,str) or not 1<=len(algorithm)<=100
                 or not isinstance(person,dict)
-                or person.get('keypoint_roles') not in (['hip','ankle'],['hip','knee'])):return None,None
+                or not floor_probe_joints(candidate, person)):return None,None
         box=person.get('bbox');points=person.get('keypoints')
         if (not isinstance(box,list) or len(box)!=4
                 or any(type(v) not in (int,float) or not math.isfinite(v) for v in box)
@@ -397,6 +413,18 @@ class PatrolFallObserver:
         # localization cannot supply a patient position on the map.
         if position is None and not self.visual_floor_review(proposal, position, self.camera_moving()):
             return None, None
+        if candidate['reason'] != 'END_ON_LOWER_BODY':
+            # Count independent depth exposures, not two uses of a cached RGB frame.
+            from .patrol_sensing import stamp_ns
+            if (pair is None or not person.get('tracking_revision') or type(candidate.get('track_id')) is not int
+                    or person.get('track_id') != candidate['track_id']):
+                return None, None
+            identity = (person['tracking_revision'], person['track_id'], tuple(person['keypoint_roles']))
+            stamp = stamp_ns(pair[1])
+            self.last_stationary_limb = (identity, stamp)
+            if previous_limb is None or previous_limb[0] != identity or not 0 < stamp-previous_limb[1] <= 1_000_000_000:
+                self.location_reason='PARTIAL_AWAITING_SECOND_DEPTH'
+                return None, None
         track_id=candidate.get('track_id');overlay=result.get('overlay')
         if (type(track_id) is int and isinstance(overlay,dict) and isinstance(overlay.get('detections'),list)):
             proposal['overlay']={**overlay,'detections':[
@@ -441,7 +469,8 @@ class PatrolFallObserver:
             self.location_reason = self.location_diagnostics.get('reason','DEPTH_PROJECTION_UNAVAILABLE')
             return None
 
-        projection=dict(end_on=end_on,max_height=min(.45,(self.config.get('depth') or {}).get('end_on_max_height_m',.30)),
+        projection=dict(end_on=end_on,limb_roles=person.get('keypoint_roles'),
+                        max_height=min(.45,(self.config.get('depth') or {}).get('end_on_max_height_m',.30)),
                         diagnostics=self.location_diagnostics,
                         hip_midpoint=person.get('keypoint_roles')==['hip','hip'])
         base = ros.get('base_frame')

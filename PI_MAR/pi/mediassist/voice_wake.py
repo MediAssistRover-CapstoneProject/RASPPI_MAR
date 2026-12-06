@@ -117,6 +117,8 @@ class WakeSegmenter:
         # Keep softer phonemes after onset without letting ambient noise hold it open.
         release = max(self.minimum * .75, self.noise_floor * 1.25)
         active = speech and level >= (release if self.frames else threshold)
+        self.conditioned_frame = frame
+        self.active_frame = active
         self.quiet = 0 if active else self.quiet + 1
         if self.wait_for_quiet:
             if self.quiet >= self.silence_frames:
@@ -231,8 +233,15 @@ async def wait_phrase(player,ai,settings,segmenter=None):
         raise StepError('VOICE_WAKE_CONFIG_INVALID')
     recorder=shutil.which('arecord')
     if not recorder:raise StepError('VOICE_ALSA_TOOLS_MISSING')
-    queue=asyncio.Queue(maxsize=2)
+    from .voice_keyword import load_detector
+    detector = await asyncio.to_thread(load_detector, settings)
+    clips=asyncio.Queue(maxsize=2)
+    blocks=asyncio.Queue(maxsize=4)
+    second_opinion=settings.get('server_second_opinion', True)
+    if type(second_opinion) is not bool:
+        raise StepError('VOICE_WAKE_CONFIG_INVALID', 'server_second_opinion')
     print(f'VOICE_WAKE_LISTENING: {phrase}', flush=True)
+    logging.info('VOICE_WAKE_ENGINE engine=%s', detector.name if detector else 'server')
 
     async def capture():
         from .voice_chat import stop_process
@@ -241,30 +250,63 @@ async def wait_phrase(player,ai,settings,segmenter=None):
                 '-f','S16_LE','-r',str(SAMPLE_RATE),'-c','1',stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
             try:
+                pending = bytearray()
+                voiced = deque(maxlen=50)
+                sequence = 0
                 while True:
                     try:frame=await asyncio.wait_for(proc.stdout.readexactly(FRAME_BYTES),1.5)
                     except (asyncio.IncompleteReadError,asyncio.TimeoutError):
                         raise StepError('VOICE_MIC_STREAM_FAILED') from None
                     pcm=segmenter.push(frame)
-                    if pcm is not None:
-                        if queue.full():
-                            queue.get_nowait()
+                    if detector is not None:
+                        voiced.append(segmenter.active_frame)
+                        pending.extend(segmenter.conditioned_frame)
+                        if len(pending) >= detector.block_bytes:
+                            block = bytes(pending[:detector.block_bytes])
+                            del pending[:detector.block_bytes]
+                            if blocks.full():
+                                blocks.get_nowait()
+                            sequence += 1
+                            blocks.put_nowait((time.monotonic(), sequence, block, sum(voiced) >= 4))
+                    if pcm is not None and (detector is None or second_opinion):
+                        if clips.full():
+                            clips.get_nowait()
                             logging.info('VOICE_WAKE_DROPPED reason=QUEUE_REPLACED')
-                        queue.put_nowait((time.monotonic(),str(uuid.uuid4()),pcm))
+                        clips.put_nowait((time.monotonic(),str(uuid.uuid4()),pcm))
             finally:
                 await stop_process(proc)
                 segmenter.reset()
 
-    producer=asyncio.create_task(capture())
-    getter=None;completed=False
-    try:
+    async def local_wake():
+        nonlocal detector
+        last_sequence = 0
+        try:
+            while True:
+                captured, sequence, block, has_speech = await blocks.get()
+                if sequence != last_sequence + 1:
+                    await asyncio.to_thread(detector.reset)
+                last_sequence = sequence
+                if time.monotonic() - captured > .5:
+                    last_sequence = -1
+                    continue
+                matched = await asyncio.to_thread(detector.detect, block)
+                age = time.monotonic() - captured
+                if matched and has_speech and age <= .5:
+                    logging.info('VOICE_WAKE_LOCAL_MATCH engine=%s block_age_ms=%d', detector.name, round(age*1000))
+                    return
+        except Exception as error:
+            logging.warning('VOICE_WAKE_LOCAL_FAILED engine=%s cause=%s fallback=server',
+                            detector.name, type(error).__name__)
+            detector = None
+            await asyncio.Future()  # The remote listener now owns wake decisions until this turn ends.
+
+    remote_inflight=False
+    async def server_wake():
+        nonlocal remote_inflight
         while True:
-            getter=asyncio.create_task(queue.get())
-            done,_=await asyncio.wait((producer,getter),return_when=asyncio.FIRST_COMPLETED)
-            if producer in done:
-                producer.result()
-                raise StepError('VOICE_MIC_STREAM_FAILED')
-            captured,request_id,pcm=getter.result();getter=None
+            captured,request_id,pcm=await clips.get()
+            if detector is not None:
+                await asyncio.sleep(.24)  # Give the streaming decoder first use of the end of the phrase.
             queued_ms=round((time.monotonic()-captured)*1000)
             if queued_ms>max_age*1000:
                 logging.info('VOICE_WAKE_DROPPED request_id=%s reason=STALE queued_ms=%d',request_id,queued_ms)
@@ -272,17 +314,32 @@ async def wait_phrase(player,ai,settings,segmenter=None):
                 continue
             started=time.monotonic()
             try:
-                matched=await asyncio.to_thread(ai.detect_wake,pcm,request_id)
+                remote_inflight=True
+                try:
+                    matched=await asyncio.to_thread(ai.detect_wake,pcm,request_id)
+                except (StepError, OSError) as error:
+                    remote_inflight=False
+                    if detector is None:raise
+                    logging.warning('VOICE_WAKE_SERVER_UNAVAILABLE local=%s cause=%s', detector.name, type(error).__name__)
+                    continue
+                remote_inflight=False
                 logging.info('VOICE_WAKE_PIPELINE request_id=%s queued_ms=%d roundtrip_ms=%d candidate_ms=%d',
                              request_id,queued_ms,round((time.monotonic()-started)*1000),round(len(pcm)/32))
-                if matched:
-                    completed=True
+                if matched and time.monotonic()-captured <= max_age:
                     return
             finally:del pcm
+
+    producer=asyncio.create_task(capture())
+    tasks=[producer,asyncio.create_task(server_wake())]
+    if detector is not None:
+        tasks.append(asyncio.create_task(local_wake()))
+    try:
+        done,_=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+        if producer in done:
+            producer.result()
+            raise StepError('VOICE_MIC_STREAM_FAILED')
+        for task in done:task.result()
     finally:
-        if getter is not None:getter.cancel()
-        producer.cancel()
-        await asyncio.gather(producer,*([getter] if getter else []),return_exceptions=True)
-        cancel=getattr(ai,'cancel_pending',None)
-        if cancel and not completed:cancel()
-        while not queue.empty():queue.get_nowait()
+        for task in tasks:task.cancel()
+        if remote_inflight and callable(getattr(ai,'cancel_pending',None)):ai.cancel_pending()
+        await asyncio.gather(*tasks,return_exceptions=True)

@@ -31,6 +31,13 @@ def overlap(a, b):
 def report_identity(result, provider_session):
     """Only the person that produced the event owns its reporting cooldown."""
     person = result.get('person')
+    if not isinstance(person, dict) and result.get('detection_kind') == 'FALL_TRANSITION':
+        overlay = result.get('overlay')
+        if isinstance(overlay, dict) and isinstance(overlay.get('detections'), list):
+            matches = [item for item in overlay['detections'] if isinstance(item, dict)
+                       and item.get('state') == 'SUSPECTED_FALL' and type(item.get('track_id')) is int]
+            if len(matches) == 1:
+                person = dict(track_id=matches[0]['track_id'], tracking_revision=overlay.get('tracking_revision'))
     if not isinstance(person, dict):
         candidate = result.get('floor_candidate')
         person = candidate.get('person') if isinstance(candidate, dict) else None

@@ -8,19 +8,29 @@ from uuid import uuid4
 from .contracts import StepError
 from .fall_depth import measure_person, project_ground
 from .navigation_zones import signed_distance
+from .patrol_sensing import inside_intrusion_margin, intrusion_margin
 
 
 def configuration(value):
     value = {} if value is None else value
     if not isinstance(value,dict) or type(value.get('enabled',False)) is not bool:
         raise StepError('INVALID_SHARED_RESTRICTED_CONFIG')
-    result = dict(enabled=value.get('enabled',False))
-    for key,default,low,high in (('confirm_sec',.75,.4,5.),('cooldown_sec',30.,10.,600.),('margin_m',.08,.02,.30)):
+    result = dict(enabled=value.get('enabled',False), margin_m=intrusion_margin(value))
+    for key,default,low,high in (('confirm_sec',.75,.4,5.),('cooldown_sec',30.,10.,600.)):
         v=value.get(key,default)
         if type(v) not in (int,float) or not math.isfinite(v) or not low<=v<=high:
             raise StepError('INVALID_SHARED_RESTRICTED_CONFIG',key)
         result[key]=v
     return result
+
+
+def ground_feet(person):
+    return (person['location'], person['other_foot']) if 'other_foot' in person else (person['location'],)
+
+
+def deepest_foot(feet, zone):
+    return min(((signed_distance((foot['xM'], foot['yM']), zone['points']), foot) for foot in feet),
+               key=lambda item: item[0])
 
 
 class SharedRestrictedMonitor:
@@ -65,13 +75,14 @@ class SharedRestrictedMonitor:
                     or not .5<=person['confidence']<=1):continue
             try:
                 measured=measure_person(pair,person.get('keypoints'),self.observer.config['depth'])
-                location=project_ground(measured,tf.transform,self.observer.config['depth']['floor_z_m']) if measured else None
+                feet=project_ground(measured,tf.transform,self.observer.config['depth']['floor_z_m'],individual=True) if measured else None
             except (StepError,ValueError,TypeError):continue
-            if location:
+            if feet:
                 session=self.observer.adapter.worker['navigation_session']
-                location.update(capturedAt=captured_at,navigationSessionId=revision[0],initializationRevision=revision[1],
+                for foot in feet:
+                    foot.update(capturedAt=captured_at,navigationSessionId=revision[0],initializationRevision=revision[1],
                                 mapId=session['map_id'],mapAssetHash=session['map_asset_hash'])
-                mapped.append(dict(track_id=person['track_id'],confidence=person['confidence'],location=location))
+                mapped.append(dict(track_id=person['track_id'],confidence=person['confidence'],location=feet[0],other_foot=feet[1]))
         # Unlocated people make a negative observation unknown, never clear.
         detections=result.get('overlay',{}).get('detections',[])
         complete=isinstance(detections,list) and len(mapped)==len(detections)
@@ -94,11 +105,13 @@ class SharedRestrictedMonitor:
         seen=set()
         for zone in self.zones():
             for person in people:
-                location=person['location']
-                x,y=location['xM'],location['yM'];xmin,ymin,xmax,ymax=zone['bounds']
-                if not xmin<x<xmax or not ymin<y<ymax:continue
+                xmin,ymin,xmax,ymax=zone['bounds']
+                feet=ground_feet(person)
+                if not any(xmin<foot['xM']<xmax and ymin<foot['yM']<ymax
+                           for foot in feet):continue
+                gap,location=deepest_foot(feet,zone)
                 key=(step['jobId'],zone['zone_id'],person['track_id']);seen.add(key)
-                if signed_distance((location['xM'],location['yM']),zone['points'])>=-self.config['margin_m']:
+                if not inside_intrusion_margin(gap,self.config['margin_m']):
                     self.candidates.pop(key,None);continue
                 first,last,count=self.candidates.get(key,(now,now,0))
                 if now-last>1.:first,count=now,0
@@ -161,8 +174,10 @@ class SharedRestrictedMonitor:
             last=sample['at']
             if sample['algorithm']!=profile['model_version']:
                 raise StepError('AI_RESTRICTED_PROFILE_MODEL_MISMATCH')
-            intrusion=any(signed_distance((p['location']['xM'],p['location']['yM']),zone['points'])<-self.config['margin_m'] for p in sample['people'])
-            if not intrusion and (not sample['complete'] or not zone_visible(sample['pair'],sample['transform'],coverage,self.observer.config['depth'])):
+            margin=self.config['margin_m']
+            gaps=[deepest_foot(ground_feet(p),zone)[0] for p in sample['people']]
+            intrusion=any(inside_intrusion_margin(gap,margin) for gap in gaps)
+            if not intrusion and (any(gap<=margin for gap in gaps) or not sample['complete'] or not zone_visible(sample['pair'],sample['transform'],coverage,self.observer.config['depth'])):
                 stable=0;continue
             stable=stable+1 if intrusion==previous else 1;previous=intrusion
             if stable<2:continue

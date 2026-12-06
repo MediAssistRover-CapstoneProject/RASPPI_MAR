@@ -50,11 +50,11 @@ class StatePublisher:
         self.pid=os.getpid();self.ticks=Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()[19]
         self.failed=False
 
-    def publish(self,status,connected):
+    def publish(self,status,connected,patrol_move_job_id=None):
         try:
             session=self.worker['navigation_session']
             value=dict(pid=self.pid,startTicks=self.ticks,status=status,connected=bool(connected),
-                       sessionId=session['session_id'],mapId=session['map_id'],
+                       sessionId=session['session_id'],mapId=session['map_id'],patrolMoveJobId=patrol_move_job_id,
                        expiresMonotonic=time.monotonic()+max(7.,2*self.worker['heartbeat_sec']+1))
             fd,name=tempfile.mkstemp(prefix='.state-',dir=self.path.parent)
             try:
@@ -103,7 +103,8 @@ class VoiceRuntime:
                      and self.wake_admission.get('wakeAllowed') is True
                      and bool(self.wake_admission.get('patrolJobId')))
         return bool(value.get('connected') and (value.get('status')=='IDLE'
-                    or (self.handoff or patrol_wake) and value.get('status')=='BUSY'))
+                    or (self.handoff or patrol_wake or wake and value.get('patrolMoveJobId'))
+                    and value.get('status')=='BUSY'))
 
     async def refresh_availability(self,interaction_id=None):
         """At most one admission GET per second; only the BE admits a patrol wake."""
@@ -171,7 +172,8 @@ class VoiceRuntime:
         task=asyncio.create_task(operation)
         try:
             while not task.done():
-                if wake and self.reader.read().get('status')=='BUSY':
+                state=self.reader.read() if wake else {}
+                if wake and state.get('status')=='BUSY' and not state.get('patrolMoveJobId'):
                     await self.refresh_availability()
                 elif not wake and self.lease_task is not None and not self.handoff and self.admission_interaction:
                     view=await self.refresh_availability(self.admission_interaction)
@@ -233,7 +235,7 @@ class VoiceRuntime:
                     self.handoff=False
                     if self.be_client is None:self.be_client=VoiceClient(self.worker)
                     state=self.reader.read()
-                    if state.get('connected') and state.get('status')=='BUSY':
+                    if state.get('connected') and state.get('status')=='BUSY' and not state.get('patrolMoveJobId'):
                         await self.refresh_availability()
                     if not self.available(wake=True):
                         idle_since=None;self.report('WAIT_ROBOT_IDLE');await asyncio.sleep(.25);continue
@@ -262,6 +264,15 @@ class VoiceRuntime:
                         self.prewarm_task.cancel()
                         await asyncio.gather(self.prewarm_task,return_exceptions=True)
                     self.report('CHECK_WAKE')
+                    state=self.reader.read()
+                    if state.get('status')=='BUSY' and state.get('patrolMoveJobId'):
+                        # The worker can arm the microphone locally. Only a
+                        # matching BE admission and the normal lease can interrupt this MOVE.
+                        self.admission_checked_at=-float('inf')
+                        view=await self.refresh_availability()
+                        if view.get('wakeAllowed') is not True or view.get('patrolJobId')!=state['patrolMoveJobId']:
+                            logging.info('VOICE_WAKE_NOT_ADMITTED reason=%s',view.get('reason','NO_ADMISSION'))
+                            continue
                     history=History(self.be_client,ai.marker)
                     history_status='FAILED';start_task=None
                     try:

@@ -133,7 +133,7 @@ def measure_person(pair, keypoints, config, diagnostics=None):
 
 
 def project_person(measurement, transform, floor_z, *, end_on=False, max_height=.30,
-                   diagnostics=None, hip_midpoint=False, allow_below_floor_estimate=False):
+                   diagnostics=None, hip_midpoint=False, allow_below_floor_estimate=False, limb_roles=None):
     def unavailable(reason):
         if diagnostics is not None:diagnostics['reason']=reason
         return None
@@ -155,7 +155,16 @@ def project_person(measurement, transform, floor_z, *, end_on=False, max_height=
                 or abs(heights[0] - heights[1]) > .22):
             return unavailable('DEPTH_BELOW_FLOOR')
     if end_on:
-        if span < .25:return unavailable('DEPTH_BODY_SPAN_INVALID')
+        # Horizontal span in metres includes displacement down the optical axis.
+        # A visible upper arm, head-to-shoulder or shin is shorter than hip-to-ankle.
+        low, high = .25, 1.2
+        if limb_roles == ['shoulder', 'elbow']:
+            low, high = .15, .50
+        elif limb_roles == ['shoulder', 'head']:
+            low, high = .11, .42
+        elif limb_roles == ['knee', 'ankle']:
+            low, high = .18, .65
+        if not low <= span <= high:return unavailable('DEPTH_BODY_SPAN_INVALID')
         if abs(heights[0]-heights[1]) > .18 or max(heights) > max_height:
             return unavailable('PERSON_NOT_NEAR_FLOOR')
     # Two hips locate the pelvis midpoint; hip+knee/ankle keeps the hip as the
@@ -172,7 +181,7 @@ def project_person(measurement, transform, floor_z, *, end_on=False, max_height=
     return position
 
 
-def project_ground(measurement, transform, floor_z):
+def project_ground(measurement, transform, floor_z, *, individual=False):
     """Two observed ankles locate a standing person, independently of fall posture rules."""
     import numpy as np
     points, skew = measurement
@@ -182,6 +191,11 @@ def project_ground(measurement, transform, floor_z):
     if (not np.isfinite(ground).all() or any(not -.15 <= z <= .30 for z in heights)
             or math.hypot(*(ground[0]-ground[1])[:2]) > 1.2):
         return None
+    if individual:
+        return [dict(xM=round(float(anchor[0]),4), yM=round(float(anchor[1]),4),
+                     rangeM=round(float(point[2]),4), depthSkewMs=round(skew/1e6,3),
+                     floorHeightM=round(height,4))
+                for anchor, point, height in zip(ground, points, heights)]
     anchor = (ground[0]+ground[1])/2
     return dict(xM=round(float(anchor[0]),4), yM=round(float(anchor[1]),4),
                 rangeM=round(float((points[0][2]+points[1][2])/2),4),

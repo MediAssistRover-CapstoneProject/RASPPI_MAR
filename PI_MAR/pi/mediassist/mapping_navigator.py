@@ -270,6 +270,17 @@ class MappingNavigator:
             if not await self.adapter.stop():raise StepError('GOAL_STOP_UNCONFIRMED')
         finally:self.target=None;self.result=None
 
+    def resume_after_sensor_hold(self, hold_started, now):
+        """Count time without usable sensors separately from lack of progress."""
+        if self.target is None:
+            return
+        self.progress_at += max(0., now - max(hold_started, self.progress_at))
+        self.velocity_missing_at = None
+        self.velocity_blocked_at = None
+        self.stationary_at = None
+        self.rotation_sample = None
+        self.retarget_evidence = None
+
     async def retarget_observed(self, plan, snapshot, pose, now):
         """Retire an en-route frontier only after two distinct map revisions agree."""
         target = self.target
@@ -280,6 +291,7 @@ class MappingNavigator:
         point = (pose['x_m'], pose['y_m'])
         if (anchor is None or alternative is None or revision is None or now < self.retarget_after
                 or now-self.started < 3. or self.result is None or self.result.done()
+                or (self.progress_pose is not None and now - self.progress_at < 1.)
                 or math.dist(point, (target['x_m'],target['y_m'])) < .40
                 or math.dist(anchor, alternative) < .50
                 or plan.get('seed_obstacle_clearance_m',0.) < plan.get('clearance_radius_m',.25)+.07

@@ -38,8 +38,14 @@ class StepWorker:
 
     def publish_voice_state(self,status=None):
         if self.voice_publisher:
+            active=self.active or {}
+            manual=self.manual_context()
+            listening_job=(active.get('jobId') if active.get('stepType')=='MOVE'
+                           and active.get('params',{}).get('mode')=='PATROL'
+                           and getattr(self.adapter,'fall_motion_hold',None) is None
+                           and not (manual and manual.manual_drive.busy(manual.gamepad)) else None)
             self.voice_publisher.publish(status or self.status(),
-                self.connection_ready and not self.shutting_down and not self.session_fault)
+                self.connection_ready and not self.shutting_down and not self.session_fault, listening_job)
 
     def advertised_capabilities(self):
         from .staff_qr import CAPABILITIES

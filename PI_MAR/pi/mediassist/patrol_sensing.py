@@ -10,6 +10,20 @@ import time
 from .contracts import StepError
 from .navigation_zones import signed_distance
 
+DEFAULT_INTRUSION_MARGIN_M = .02
+
+
+def intrusion_margin(config):
+    margin = config.get('margin_m', DEFAULT_INTRUSION_MARGIN_M)
+    if type(margin) not in (float, int) or not math.isfinite(margin) or not .01 <= margin <= .30:
+        raise StepError('INVALID_RESTRICTED_ZONE_CONFIG', 'margin_m')
+    return margin
+
+
+def inside_intrusion_margin(gap, margin):
+    # Coordinates and polygon rotations can differ by floating-point roundoff at exactly 2 cm.
+    return gap <= -margin + 1e-9
+
 
 def configuration(ai, camera):
     provider = ai.get('restricted_zone')
@@ -41,6 +55,7 @@ def configuration(ai, camera):
         raise StepError('INVALID_RESTRICTED_ZONE_CONFIG', 'floor_z_m')
     if type(provider.setdefault('rgb_rectified', False)) is not bool:
         raise StepError('INVALID_RESTRICTED_ZONE_CONFIG', 'rgb_rectified')
+    provider['margin_m'] = intrusion_margin(provider)
     return provider
 
 
@@ -258,6 +273,7 @@ def classify(detector, rgb, depth, info, transform, polygon, coverage, config):
     matrix, distortion = calibration(info, rgb, config['rgb_rectified'])
     rotation, offset = camera_transform(transform)
     unknown = False
+    margin = config.get('margin_m', DEFAULT_INTRUSION_MARGIN_M)
     for ankles in detector.ankles(frame):
         locations = []
         for u, v, confidence in ankles:
@@ -271,9 +287,9 @@ def classify(detector, rgb, depth, info, transform, polygon, coverage, config):
             point = rotation @ (x*z, y*z, z) + offset
             if np.isfinite(point).all() and abs(point[2] - config['floor_z_m']) <= .30:
                 locations.append(signed_distance(point[:2], polygon))
-        if any(gap < -.08 for gap in locations):
+        if any(inside_intrusion_margin(gap, margin) for gap in locations):
             return True
-        if len(locations) != 2 or any(gap <= .08 for gap in locations):
+        if len(locations) != 2 or any(gap <= margin for gap in locations):
             unknown = True
     if unknown or coverage is None:
         return None

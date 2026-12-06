@@ -428,6 +428,10 @@ class MappingManager:
                     'hold_sec': round(now-pose_hold_started,3), **pose_diagnostic}))
                 if navigator:
                     self.adapter.clear_navigation_velocity()
+            if navigator and auto.phase == 'RUNNING' and not (waiting_for_pose or waiting_for_scan):
+                previous_holds = [started for started in (pose_hold_started, scan_hold_started) if started is not None]
+                if previous_holds:
+                    navigator.resume_after_sensor_hold(min(previous_holds), now)
             rear_blocked=auto.reason=='REPLANNING_REAR_BLOCKED' and auto.phase=='RUNNING'
             lidar_blocked=auto.reason=='REPLANNING_LIDAR_BLOCKED' and auto.phase=='RUNNING'
             route_blocked=rear_blocked or lidar_blocked

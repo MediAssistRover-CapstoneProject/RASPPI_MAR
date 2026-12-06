@@ -52,6 +52,36 @@ class NavigatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.navigator.active)
         self.exploration.exclude_goal.assert_called_once()
 
+    async def test_sensor_hold_does_not_consume_navigation_progress_budget(self):
+        with patch.dict(sys.modules,self.modules):
+            await self.navigator.tick(self.plan,self.pose,10.)
+        self.navigator.progress_at = 15.
+        self.navigator.velocity_missing_at = 19.
+        self.navigator.velocity_blocked_at = 19.
+        self.navigator.stationary_at = 19.
+        self.navigator.resume_after_sensor_hold(20., 20.5)
+        self.assertEqual(self.navigator.progress_at, 15.5)
+        self.assertIsNone(self.navigator.velocity_missing_at)
+        self.assertIsNone(self.navigator.velocity_blocked_at)
+        self.assertIsNone(self.navigator.stationary_at)
+        self.assertIs(self.navigator.result, self.result)
+        self.adapter.stop.assert_not_awaited()
+
+    async def test_recent_translation_keeps_current_goal_through_frontier_refresh(self):
+        self.plan['goal']['frontier_anchor'] = (1.,0.)
+        alternative = dict(goal=dict(x_m=0., y_m=1., yaw_rad=1., frontier_anchor=(0.,1.2)),
+                           seed_obstacle_clearance_m=.7, seed_unknown_clearance_m=.7)
+        with patch.dict(sys.modules,self.modules):
+            await self.navigator.tick(self.plan,self.pose,10.)
+        snapshot = dict(width=100, height=100, resolution=.025, origin=[-.5,-1.25,0.], data=bytes(10000))
+        self.exploration.observed_revision = 1
+        self.assertFalse(await self.navigator.retarget_observed(alternative,snapshot,self.pose,13.))
+        self.navigator.progress_at = 13.4
+        self.exploration.observed_revision = 2
+        self.assertFalse(await self.navigator.retarget_observed(alternative,snapshot,self.pose,13.5))
+        self.assertIsNone(self.navigator.retarget_evidence)
+        self.adapter.stop.assert_not_awaited()
+
     async def test_observed_frontier_keeps_goal_if_nearby_patch_still_unknown(self):
         self.plan['goal']['frontier_anchor']=(1.,0.)
         alternative=dict(goal=dict(x_m=0.,y_m=1.,yaw_rad=1.,frontier_anchor=(0.,1.2)),

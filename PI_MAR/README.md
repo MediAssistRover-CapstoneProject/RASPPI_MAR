@@ -506,6 +506,8 @@ Từ khóa hiện tại là **“M A”**, đọc “Mờ A” hoặc “Em A”
 "wake": {
   "mode": "local_ai",
   "phrase": "M A",
+  "local_engine": "auto",
+  "server_second_opinion": true,
   "vad_mode": 2,
   "vad_threshold": 0.004,
   "noise_margin_db": 6,
@@ -513,6 +515,25 @@ Từ khóa hiện tại là **“M A”**, đọc “Mờ A” hoặc “Em A”
   "max_seconds": 4
 }
 ```
+
+Khi `local_engine=auto`, tiến trình voice ưu tiên Vosk tiếng Việt nếu có model.
+Trong môi trường Python chạy voice, cài `vosk==0.3.45`, giải nén
+[`vosk-model-small-vn-0.4.zip`](https://alphacephei.com/vosk/models/vosk-model-small-vn-0.4.zip)
+vào `/home/ubuntu/mar-models/`. SHA-256 của file ZIP đã thử là
+`efe5c8494212110471a79befc48c79da679e5b1fc52a4ffb500222ff86d622e5`.
+Có thể đặt `wake.keyword_model` thành đường dẫn tuyệt đối tới thư mục model khác.
+Vosk đọc từng khối PCM 16 kHz từ cùng micro, xác minh hai từ và ghi
+`VOICE_WAKE_LOCAL_MATCH` khi nhận thành công. Khi Pi chưa có model, log
+`VOICE_WAKE_LOCAL_UNAVAILABLE` cho biết hệ thống chuyển sang server.
+`server_second_opinion=true` cho phép server xét thêm đoạn tiếng nói nếu Pi
+chưa nhận ra. Đặt `false` để đo riêng bộ nhận cục bộ khi model đã nạp.
+
+Để thử mô hình chuyên nhận từ khóa, dùng `openwakeword==0.6.0` và
+`wake.local_engine=openwakeword`. Cài các model đặc trưng melspectrogram và
+embedding ONNX bằng tiện ích `openwakeword.utils.download_models()` của thư viện,
+rồi đặt `keyword_model` tới file ONNX đã huấn luyện cho “Mờ A / Em A”.
+Ngưỡng thử mặc định `keyword_threshold=0.65` cần hai khối 80 ms liên tiếp đạt
+ngưỡng. Chọn ngưỡng bằng bản ghi người thật khi bánh đứng yên và khi chạy.
 
 Pi dùng WebRTC VAD trong `pi/requirements.txt` để loại tiếng không phải lời nói,
 ước lượng tiếng nền và ưu tiên lời nói nổi bật hơn nền (mặc định biên độ gấp
@@ -528,7 +549,9 @@ mức âm nền, ngưỡng, độ dài và dấu hiệu vỡ tiếng; không ghi
 dùng. Cấu hình cũ không có `wake.mode` vẫn nhận sự kiện từ firmware WonderEcho
 qua `/dev/wonderecho`.
 
-Voice chờ gọi khi robot IDLE; trong tuần tra, chỉ nghe gọi khi BE cho phép.
+Voice chờ gọi khi robot IDLE. Trong MOVE tuần tra, worker báo mã job qua bộ nhớ
+tạm cục bộ để tiến trình voice nghe ngay cả khi đang di chuyển. Khi có “M A”,
+Pi đối chiếu đúng mã job với BE trước khi yêu cầu tạm dừng tuần tra.
 Sau tín hiệu đánh thức, Pi mở interaction có lease và chờ BE cho phép trò chuyện
 cùng trạng thái dừng IDLE tại Pi. BE kiểm tra job và recovery, kể cả bước chờ do
 server xử lý; tuần tra phải dừng trước khi hội thoại bắt đầu. Admin vẫn dùng

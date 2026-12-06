@@ -162,7 +162,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                                               'nearest_lidar_m':3.,'obstacle_points':[]},10.)
             item.exploration=Mock();item.exploration.no_progress.return_value=False
             item.exploration.poll.return_value=({'state':state,'reason':reason,'seed_body_clear':clear,'goal':None},None)
-            item.navigator=N(active=True,tick=AsyncMock(return_value=((.1,0.,0.),'FOLLOW_FRONTIER_NAV2')),stop=AsyncMock())
+            item.navigator=N(active=True,egress=None,record_trail=Mock(),retarget_observed=AsyncMock(return_value=False),tick=AsyncMock(return_value=((.1,0.,0.),'FOLLOW_FRONTIER_NAV2')),stop=AsyncMock())
             def twist():return N(linear=N(x=0.,y=0.,z=0.),angular=N(x=0.,y=0.,z=0.))
             with patch.dict(sys.modules,{'geometry_msgs.msg':N(Twist=twist)}),patch('mediassist.mapping.time.monotonic',return_value=10.1):
                 await item.tick(True,True)
@@ -184,7 +184,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                                        'gate':{'value':{'reason':'REAR_OBSTACLE'}}}
         goal=dict(x_m=1.,y_m=0.,yaw_rad=0.)
         item.exploration=Mock();item.exploration.poll.return_value=({'state':'FRONTIERS_PRESENT','goal':goal},None)
-        item.navigator=N(active=True,target=goal,tick=AsyncMock(),stop=AsyncMock())
+        item.navigator=N(active=True,egress=None,record_trail=Mock(),retarget_observed=AsyncMock(return_value=False),target=goal,tick=AsyncMock(),stop=AsyncMock())
         def twist():return N(linear=N(x=0.,y=0.,z=0.),angular=N(x=0.,y=0.,z=0.))
         with patch.dict(sys.modules,{'geometry_msgs.msg':N(Twist=twist)}),patch('mediassist.mapping.time.monotonic',return_value=10.1):
             await item.tick(True,True)
@@ -208,7 +208,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         item.auto.cfg=profile();item.auto_selected=True
         item.auto.accept(dict(action='START',runId=auto.RUN,maxDurationSec=180,stopOnReturn=False),10.,auto.POSE,.9)
         item.exploration=Mock();item.exploration.poll.return_value=({'state':'FRONTIERS_PRESENT','goal':dict(x_m=1.,y_m=0.,yaw_rad=0.)},None)
-        item.navigator=N(active=True,tick=AsyncMock(return_value=((.25,.1,.3),'FOLLOW_FRONTIER_NAV2')),stop=AsyncMock())
+        item.navigator=N(active=True,egress=None,record_trail=Mock(),retarget_observed=AsyncMock(return_value=False),tick=AsyncMock(return_value=((.25,.1,.3),'FOLLOW_FRONTIER_NAV2')),stop=AsyncMock())
         item.grid=({},11.);item.auto_scan=({**auto.CLEAR,'back_m':1.},11.)
         def twist():return N(linear=N(x=0.,y=0.,z=0.),angular=N(x=0.,y=0.,z=0.))
         with patch.dict(sys.modules,{'geometry_msgs.msg':N(Twist=twist)}),patch('mediassist.mapping.time.monotonic',return_value=11.):
