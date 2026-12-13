@@ -19,7 +19,7 @@ server={
                  "targets":{"type":"array","items":{"type":"object"}},
                  "index":{"type":"integer","minimum":0},"endpoint_id":UUID_SCHEMA,
                  "detection_event_id":UUID_SCHEMA},
- "AUTHENTICATE":{"purpose":text(["DELIVERY_SENDER","DELIVERY_RECEIVER"])},
+ "AUTHENTICATE":{"purpose":text(["DELIVERY_SENDER","DELIVERY_RECEIVER","DELIVERY_SOS"])},
  "HANDLE_PAYLOAD":{"action":text(["LOAD","UNLOAD"]),"service_request_id":UUID_SCHEMA,
                    "compartment_id":text(),"items":{"type":"array","minItems":1,"items":obj({"item_code":text(),"quantity":{"type":"integer","minimum":1}})}},
  "NOTIFY":{"notification_type":text(),"severity":text(["INFO","WARNING","CRITICAL"]),"data":{"type":"object"},"require_ack":{"type":"boolean"}},
@@ -31,12 +31,12 @@ catalog={}
 for kind,old in legacy.items():
     pi=kind in PARAMS
     catalog[kind]={"executor":"PI" if pi else "BE",
-        "status":"DEFERRED" if kind=="AUTHENTICATE" else "IMPLEMENTED_ON_PI" if pi else "BE_IMPLEMENTATION_REQUIRED",
+        "status":"IMPLEMENTED_ON_BE" if kind=="AUTHENTICATE" else "IMPLEMENTED_ON_PI" if pi else "BE_IMPLEMENTATION_REQUIRED",
         "input_schema":PARAMS[kind] if pi else obj(server[kind], ["service_key"] if kind=="DATA_SERVICE" else None),
         "note":""}
 catalog["WAIT"]["executor"]="PI_FOR_DURATION_BE_FOR_EVENT"
 catalog["WAIT"]["note"]="Pi rejects EVENT. BE owns staff event and correlation."
-catalog["CONTROL_HARDWARE"]["note"]="UNLOCK disabled by default; commissioning-only opening is explicitly enabled locally. Staff verification is not implemented."
+catalog["CONTROL_HARDWARE"]["note"]="UNLOCK requires local enablement. STAFF_VERIFIED uses an unexpired grant scoped to the handover."
 catalog["EXECUTE_SENSING"]["note"]="Health/US100 implemented. AI requires a real publisher on /mediassist/ai/observations; model weights/inference not included."
 catalog["DATA_SERVICE"]["note"]="Resolved flat fields match BE handlers. Required service-specific fields are enforced below."
 catalog["DATA_SERVICE"]["input_schema"]["allOf"]=[
@@ -44,7 +44,7 @@ catalog["DATA_SERVICE"]["input_schema"]["allOf"]=[
     for key,required in {"QUERY_HOSPITAL_INFORMATION":["question"],"RESOLVE_TARGETS":["endpoint_group_id"],
     "SELECT_TARGET":["targets","index"],"CHECK_TARGET":["endpoint_id"],"CREATE_FALL_INCIDENT":["detection_event_id"],
     "COMMIT_MAP_ARTIFACT":["mapping_session_id","artifact_id","floor_id","map_name"]}.items()]
-catalog["AUTHENTICATE"]["note"]="No successful grant is generated. Delivery with staff authentication is pending."
+catalog["AUTHENTICATE"]["note"]="BE verifies staff and issues a short-lived grant. SOS handover requires the on-duty responder QR."
 write("command.schema.json",COMMAND_SCHEMA)
 write("step_types.contract.json",{"contract":CONTRACT,"step_types":catalog})
 envelope=obj({"protocolVersion":{"const":"1.0"},"messageId":UUID_SCHEMA,"operationKey":text(),

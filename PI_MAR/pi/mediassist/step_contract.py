@@ -134,7 +134,9 @@ def hardware_authorization_mode(step, cfg):
             raise StepError("COMMISSIONING_UNLOCK_NOT_ALLOWED")
         return "COMMISSIONING_ONLY"
     if policy == "STAFF_VERIFIED":
-        require_current_unlock_grant(params)
+        grant = require_current_unlock_grant(params)
+        if (step.get("stepCode") == "UNLOCK_SOS") != (grant["purpose"] == "DELIVERY_SOS"):
+            raise StepError("STAFF_VERIFICATION_PURPOSE_MISMATCH")
         return policy
     if policy == "COMMISSIONING_ONLY" and not has_grant:
         return policy

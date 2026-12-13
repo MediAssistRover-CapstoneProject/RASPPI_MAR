@@ -253,14 +253,15 @@
     },
     "AUTHENTICATE": {
       "executor": "BE",
-      "status": "DEFERRED",
+      "status": "IMPLEMENTED_ON_BE",
       "input_schema": {
         "type": "object",
         "properties": {
           "purpose": {
             "enum": [
               "DELIVERY_SENDER",
-              "DELIVERY_RECEIVER"
+              "DELIVERY_RECEIVER",
+              "DELIVERY_SOS"
             ]
           }
         },
@@ -269,7 +270,7 @@
         ],
         "additionalProperties": false
       },
-      "note": "No successful grant is generated. Delivery with staff authentication is pending."
+      "note": "BE verifies staff and issues a short-lived grant. SOS handover requires the on-duty responder QR."
     },
     "CONTROL_HARDWARE": {
       "executor": "PI",
@@ -307,7 +308,8 @@
               "purpose": {
                 "enum": [
                   "DELIVERY_SENDER",
-                  "DELIVERY_RECEIVER"
+                  "DELIVERY_RECEIVER",
+                  "DELIVERY_SOS"
                 ]
               },
               "valid_until": {
@@ -331,7 +333,7 @@
         ],
         "additionalProperties": false
       },
-      "note": "UNLOCK disabled by default; commissioning-only opening is explicitly enabled locally. Staff verification is not implemented."
+      "note": "UNLOCK requires local enablement. STAFF_VERIFIED uses an unexpired grant scoped to the handover."
     },
     "HANDLE_PAYLOAD": {
       "executor": "BE",
