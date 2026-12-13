@@ -23,6 +23,48 @@ def rooms():
     return dict(width=w,height=h,resolution=.05,origin=[0.,0.,0.],frame_id='map',data=bytes(data))
 
 class RoomTests(unittest.TestCase):
+    def test_exit_detection_tracks_rotated_map_and_deferred_door_blocks_other_views(self):
+        cfg = profile()
+        snapshot = rooms()
+        raw = bytearray(snapshot['data'])
+        for y in range(35,46):
+            for x in range(94,119):
+                raw[y*snapshot['width']+x] = 255
+        snapshot['data'] = bytes(raw)
+        for angle in (0., .49, -1.3):
+            snapshot['origin'] = [-3., 1., angle]
+            c, s = math.cos(angle), math.sin(angle)
+            pose = dict(x_m=-3+2.65*c-2.05*s, y_m=1+2.65*s+2.05*c, yaw_rad=angle)
+            result = plan(snapshot, pose, cfg)
+            door = result['passage']
+            self.assertIsNotNone(door)
+            self.assertAlmostEqual(door.normal[0], c)
+            self.assertAlmostEqual(door.normal[1], s)
+            self.assertFalse(door.crossed(pose))
+            self.assertTrue(door.crossed(door.waypoint()))
+            goal = result['goal']
+            blocked = dict(cfg, _blocked_passages=[door],
+                           _deferred_clusters=[(goal['frontier_anchor'], (goal['x_m'],goal['y_m']))])
+            other = plan(snapshot, pose, blocked)
+            self.assertEqual(other['reason'], 'VISIT_UNTRAVERSED_FREE_SPACE')
+            self.assertTrue(all(door.project(p)[0]<0 for p in other['path']))
+            straddling = dict(pose, x_m=door.center[0], y_m=door.center[1])
+            stopped = plan(snapshot, straddling, blocked)
+            self.assertEqual(stopped['reason'], 'FRONTIER_CLUSTER_DEFERRED')
+            self.assertIsNone(stopped['goal'])
+            self.assertEqual(plan(snapshot, pose, cfg)['goal'], goal)
+
+    def test_parallel_walls_do_not_trigger_exit_or_skip_unseen_space(self):
+        from mediassist.mapping_doorway import find_passage
+        snapshot = rooms()
+        raw = bytearray(snapshot['width']*snapshot['height'])
+        for y in (35,45):
+            for x in range(snapshot['width']):
+                raw[y*snapshot['width']+x] = 100
+        snapshot['data'] = bytes(raw)
+        path = [(1+i*.05,2.) for i in range(50)]
+        self.assertIsNone(find_passage(snapshot, dict(x_m=1., y_m=2.), path, profile()))
+
     def test_faster_reverse_remains_braking_and_hardware_limited(self):
         cfg=profile();cfg.update(max_reverse_mps=.2,speed_mps=.2)
         configuration({'autonomy':cfg})
@@ -50,7 +92,7 @@ class RoomTests(unittest.TestCase):
         self.assertTrue(any(1.75<=y<=2.35 and 2.95<=x<=3.05 for x,y in walked))
         self.assertLess(result['goal']['y_m'],3.25) # upper sealed room cannot be reached
 
-    def test_nearby_seen_room_is_visited_before_distant_frontier(self):
+    def test_unvisited_room_is_next_when_the_nearer_frontier_is_deferred(self):
         cfg=profile();snapshot=rooms();raw=bytearray(snapshot['data'])
         for y in range(42,50):
             for x in range(2,6):raw[y*snapshot['width']+x]=255
@@ -59,6 +101,11 @@ class RoomTests(unittest.TestCase):
         cfg['_visited_poses']=[(x/10,y/10) for x in range(4,28,3) for y in range(4,43,3)]
         result=plan(snapshot,pose,cfg)
         self.assertGreater(result['frontier_count'],0)
+        self.assertEqual(result['reason'],'APPROACH_FRONTIER')
+        goal = result['goal']
+        self.assertLess(goal['x_m'], pose['x_m'])
+        cfg['_deferred_clusters'] = [(goal['frontier_anchor'], (goal['x_m'], goal['y_m']))]
+        result = plan(snapshot, pose, cfg)
         self.assertEqual(result['reason'],'VISIT_UNTRAVERSED_FREE_SPACE')
         self.assertGreater(result['goal']['x_m'],3.)
     def test_goal_completion_covers_connected_rooms_and_does_not_enter_sealed_room(self):
@@ -149,10 +196,60 @@ class RoomTests(unittest.TestCase):
         self.assertEqual(original['controller_server']['ros__parameters']['general_goal_checker']['yaw_goal_tolerance'],.1)
 
 class LoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pinned_exit_skips_goal_selection_but_rechecks_grid_and_brakes_on_blockage(self):
+        from types import SimpleNamespace as N
+        from unittest.mock import AsyncMock
+        from mediassist.mapping_doorway import Passage
+        from mediassist.frontier_mapping import FrontierWorker
+        from mediassist.mapping_navigator import MappingNavigator
+        item,_ = auto.MappingIntegrationTests().manager()
+        item.auto.cfg = profile()
+        item.auto_selected = True
+        item.auto.accept(dict(action='START',runId=auto.RUN,maxDurationSec=180,stopOnReturn=False),10.,auto.POSE,.9)
+        item.exploration = FrontierWorker(item.auto.cfg)
+        item.exploration.reset(auto.RUN)
+        item.exploration.poll = Mock(return_value=(None,None))
+        item.navigator = MappingNavigator(item.adapter,item.exploration)
+        door = Passage((.3,0.),(1.,0.),.5,.25,(.65,0.))
+        item.navigator.passage = door
+        item.navigator.passage_goal = dict(x_m=1., y_m=0., frontier_anchor=(1.3,0.))
+        item.navigator.target = door.waypoint()
+        item.navigator.progress_at = item.navigator.started = 10.
+        item.adapter.stop = AsyncMock(return_value=True)
+        item.adapter.navigation_velocity = Mock(return_value=((.05,0.,0.),True))
+        grid = dict(width=100,height=100,resolution=.025,origin=[-1.,-1.,0.],data=bytes(10000))
+        item.grid = grid,10.
+        item.auto_scan = {**auto.CLEAR,'back_m':1.,'nearest_lidar_m':3.,'obstacle_points':[]},10.
+        def twist():return N(linear=N(x=0.,y=0.,z=0.),angular=N(x=0.,y=0.,z=0.))
+        with patch.dict(sys.modules,{'geometry_msgs.msg':N(Twist=twist, PoseStamped=Mock()),
+                                     'nav2_msgs.action':N(NavigateToPose=Mock())}):
+            with patch('mediassist.mapping.time.monotonic',return_value=10.1):
+                await item.tick(True,True)
+            self.assertEqual(item.auto.reason,'MAPPING_EXIT_TO_HALL')
+            self.assertGreater(item.velocity.publish.call_args.args[0].linear.x,0.)
+            self.assertEqual(item.state['autonomy']['exploration']['goal'],door.waypoint())
+            raw = bytearray(grid['data'])
+            raw[40*100+59] = 100  # Between throat and landing on a new revision.
+            item.grid = {**grid,'data':bytes(raw)},10.2
+            item.revision += 1
+            with patch('mediassist.mapping.time.monotonic',return_value=10.2):
+                await item.tick(True,True)
+            item.exploration.poll.assert_not_called()
+            item.adapter.stop.assert_awaited_once()
+            self.assertEqual(item.auto.reason,'FRONTIER_CLUSTER_DEFERRED')
+            self.assertEqual(item.auto.phase,'RUNNING')
+            self.assertEqual(item.exploration.deferred[0][0],(1.3,0.))
+            self.assertEqual(item.velocity.publish.call_args.args[0].linear.x,0.)
+            self.assertIn('ROOM_EXIT_MAP_BLOCKED',item.adapter.node.get_logger().warning.call_args.args[0])
+            with patch('mediassist.mapping.time.monotonic',return_value=10.25):
+                await item.tick(True,True)
+            item.exploration.poll.assert_called_once()
+
     async def test_next_frontier_unavailable_does_not_cancel_existing_safe_route(self):
         from types import SimpleNamespace as N
         from unittest.mock import AsyncMock
         for state,reason,clear in (('BLOCKED','FRONTIERS_UNREACHABLE',True),
+                                  ('BLOCKED','FRONTIER_CLUSTER_DEFERRED',True),
                                   ('NO_FRONTIERS','OBSERVED_AND_VISITED_REACHABLE_SPACE',True),
                                   ('BLOCKED','ROBOT_FOOTPRINT_NOT_CLEAR_IN_MAP',False)):
             item,_=auto.MappingIntegrationTests().manager()
@@ -162,7 +259,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                                               'nearest_lidar_m':3.,'obstacle_points':[]},10.)
             item.exploration=Mock();item.exploration.no_progress.return_value=False
             item.exploration.poll.return_value=({'state':state,'reason':reason,'seed_body_clear':clear,'goal':None},None)
-            item.navigator=N(active=True,egress=None,record_trail=Mock(),retarget_observed=AsyncMock(return_value=False),tick=AsyncMock(return_value=((.1,0.,0.),'FOLLOW_FRONTIER_NAV2')),stop=AsyncMock())
+            item.navigator=N(active=True,egress=None,target={'x_m':1.,'y_m':0.},side=None,record_trail=Mock(),retarget_observed=AsyncMock(return_value=False),tick=AsyncMock(return_value=((.1,0.,0.),'FOLLOW_FRONTIER_NAV2')),stop=AsyncMock())
             def twist():return N(linear=N(x=0.,y=0.,z=0.),angular=N(x=0.,y=0.,z=0.))
             with patch.dict(sys.modules,{'geometry_msgs.msg':N(Twist=twist)}),patch('mediassist.mapping.time.monotonic',return_value=10.1):
                 await item.tick(True,True)
@@ -184,7 +281,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                                        'gate':{'value':{'reason':'REAR_OBSTACLE'}}}
         goal=dict(x_m=1.,y_m=0.,yaw_rad=0.)
         item.exploration=Mock();item.exploration.poll.return_value=({'state':'FRONTIERS_PRESENT','goal':goal},None)
-        item.navigator=N(active=True,egress=None,record_trail=Mock(),retarget_observed=AsyncMock(return_value=False),target=goal,tick=AsyncMock(),stop=AsyncMock())
+        item.navigator=N(active=True,egress=None,side=None,record_trail=Mock(),retarget_observed=AsyncMock(return_value=False),target=goal,tick=AsyncMock(),stop=AsyncMock())
         def twist():return N(linear=N(x=0.,y=0.,z=0.),angular=N(x=0.,y=0.,z=0.))
         with patch.dict(sys.modules,{'geometry_msgs.msg':N(Twist=twist)}),patch('mediassist.mapping.time.monotonic',return_value=10.1):
             await item.tick(True,True)
@@ -208,7 +305,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         item.auto.cfg=profile();item.auto_selected=True
         item.auto.accept(dict(action='START',runId=auto.RUN,maxDurationSec=180,stopOnReturn=False),10.,auto.POSE,.9)
         item.exploration=Mock();item.exploration.poll.return_value=({'state':'FRONTIERS_PRESENT','goal':dict(x_m=1.,y_m=0.,yaw_rad=0.)},None)
-        item.navigator=N(active=True,egress=None,record_trail=Mock(),retarget_observed=AsyncMock(return_value=False),tick=AsyncMock(return_value=((.25,.1,.3),'FOLLOW_FRONTIER_NAV2')),stop=AsyncMock())
+        item.navigator=N(active=True,egress=None,side=None,target={'x_m':1.,'y_m':0.},record_trail=Mock(),retarget_observed=AsyncMock(return_value=False),tick=AsyncMock(return_value=((.25,.1,.3),'FOLLOW_FRONTIER_NAV2')),stop=AsyncMock())
         item.grid=({},11.);item.auto_scan=({**auto.CLEAR,'back_m':1.},11.)
         def twist():return N(linear=N(x=0.,y=0.,z=0.),angular=N(x=0.,y=0.,z=0.))
         with patch.dict(sys.modules,{'geometry_msgs.msg':N(Twist=twist)}),patch('mediassist.mapping.time.monotonic',return_value=11.):

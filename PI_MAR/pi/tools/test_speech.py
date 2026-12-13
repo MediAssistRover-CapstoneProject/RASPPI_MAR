@@ -280,7 +280,7 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
     async def check_rearm(self,robot_available):
         runtime,_=self.runtime();runtime.options['idle_settle_sec']=0
         woke=asyncio.Event();rearmed=asyncio.Event();count=0
-        async def wake(worker,ai):
+        async def wake(worker,ai,**options):
             nonlocal count
             count+=1
             if count==1:await woke.wait()
@@ -307,6 +307,49 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(chat.await_count,int(robot_available))
                     self.assertEqual(catalog.call_count,1)
                 finally:task.cancel();await asyncio.gather(task,return_exceptions=True)
+
+    async def test_voice_sos_confirmation_only_submits_an_affirmative(self):
+        from mediassist.voice_keyword import VoiceTrigger
+        runtime,_=self.runtime();runtime.worker['speech']={}
+        ai=N(config={'wake':{}})
+        for answer in (VoiceTrigger.SOS_DECLINED, VoiceTrigger.SOS):
+            with self.subTest(answer=answer):
+                submit=AsyncMock(return_value=True)
+                with patch('mediassist.media_runtime.audio_reserved',return_value=False),\
+                     patch('mediassist.voice_chat.say',new=AsyncMock()) as say,\
+                     patch('mediassist.voice_wake.wait_phrase',new=AsyncMock(return_value=answer)) as listen:
+                    await runtime.handle_sos(VoiceTrigger.SOS_QUESTION,N(submit=submit),ai)
+                listen.assert_awaited_once()
+                self.assertTrue(listen.await_args.kwargs['confirmation'])
+                self.assertEqual(submit.await_count,int(answer is VoiceTrigger.SOS))
+                self.assertIn('Nói đồng ý hoặc không cần.',say.await_args_list[0].args[1])
+
+    async def test_direct_voice_sos_bypasses_conversation_and_confirmation(self):
+        from mediassist.voice_keyword import VoiceTrigger
+        runtime,_=self.runtime();runtime.worker['speech']={}
+        sent=asyncio.Event();runtime.options['idle_settle_sec']=0
+        runtime.worker['navigation_session']={'session_id':'same'}
+        async def wake_once(*args,**kwargs):
+            if sent.is_set():await asyncio.Future()
+            return VoiceTrigger.SOS
+        async def submit():
+            sent.set()
+            return True
+        be=N(close=Mock(),availability=Mock())
+        with tempfile.TemporaryDirectory() as folder:
+            config=Path(folder)/'ai.json';config.write_text('{}');runtime.options['config_file']=str(config)
+            with (patch('mediassist.voice_chat.controller_lock',return_value=nullcontext()),
+                 patch('mediassist.voice_chat.AiClient',return_value=N(config={},marker=config.parent/'history.json')),
+                 patch('mediassist.voice_chat.History') as history,
+                 patch('mediassist.voice_chat.wait_for_wake',side_effect=wake_once),
+                 patch('mediassist.voice_chat.say',new=AsyncMock()),
+                 patch('mediassist.voice_wake.wait_phrase',new=AsyncMock()) as confirm,
+                 patch('mediassist.voice_client.VoiceClient',return_value=be),
+                 patch('mediassist.voice_sos.VoiceSos',return_value=N(submit=submit,retry_pending=AsyncMock()))):
+                task=asyncio.create_task(runtime.run())
+                try:await asyncio.wait_for(sent.wait(),2)
+                finally:task.cancel();await asyncio.gather(task,return_exceptions=True)
+                history.assert_not_called();confirm.assert_not_awaited();be.availability.assert_not_called()
 
     async def test_goodbye_ends_once_without_calling_rag_or_dispatching(self):
         from mediassist.voice_chat import conversation,INTRO,GOODBYE,goodbye
@@ -647,7 +690,74 @@ class VoiceNavigationConfirmationTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(message,str(caught.exception))
 
 
+class VoiceSosTests(unittest.IsolatedAsyncioTestCase):
+    def test_vosk_waits_for_the_final_sos_and_rejects_questions_and_negation(self):
+        from mediassist.voice_keyword import VietnameseWake, VoiceTrigger
+
+        def result(text,confidence=1.):
+            return json.dumps(dict(text=text,result=[dict(word=word,conf=confidence) for word in text.split()]))
+
+        rec=Mock()
+        engine=N(KaldiRecognizer=Mock(return_value=rec))
+        model=N(vosk_model_find_word=lambda word: 1)
+        with patch.dict(sys.modules,{'vosk':engine}),patch('mediassist.voice_keyword._vosk_model',return_value=model):
+            wake=VietnameseWake('not-used',sos=True)
+            confirm=VietnameseWake('not-used',confirmation=True)
+        rec.AcceptWaveform.return_value=False
+        rec.PartialResult.return_value=json.dumps({'partial':'cứu tôi'})
+        for _ in range(5):self.assertIsNone(wake.detect(b''))
+        rec.FinalResult.assert_not_called()
+        rec.FinalResult.return_value=result('cứu tôi')
+        self.assertIs(wake.detect(b'',end_of_speech=True),VoiceTrigger.SOS)
+        rec.AcceptWaveform.return_value=True
+        for text,confidence,expected in (
+                ('cứu em',.95,VoiceTrigger.SOS),('tôi đau quá',.95,VoiceTrigger.SOS_QUESTION),
+                ('cứu tôi',.6,None),('phòng cấp cứu ở đâu',.99,None),('đừng gọi cấp cứu',.99,None),
+                ('mờ a',.95,VoiceTrigger.CHAT),('có',.95,None)):
+            rec.Result.return_value=result(text,confidence)
+            self.assertIs(wake.detect(b''),expected)
+        rec.Result.return_value=result('có')
+        self.assertIs(confirm.detect(b''),VoiceTrigger.SOS)
+        rec.Result.return_value=result('không cần')
+        self.assertIs(confirm.detect(b''),VoiceTrigger.SOS_DECLINED)
+
+    async def test_pending_sos_retries_the_same_incident_identity_after_restart(self):
+        from mediassist.voice_sos import VoiceSos
+        send=Mock(side_effect=[TimeoutError(), '10000000-0000-4000-8000-000000000001'])
+        robot='10000000-0000-4000-8000-000000000002'
+        be=N(cfg={'robot_id':robot},emergency_sos=send)
+        with tempfile.TemporaryDirectory() as folder:
+            marker=Path(folder)/'voice-sos-pending.json'
+            self.assertFalse(await VoiceSos(be,marker).submit())
+            pending=json.loads(marker.read_text(encoding='utf-8'))
+            self.assertTrue(await VoiceSos(be,marker).submit())
+            self.assertFalse(marker.exists())
+        self.assertEqual(send.call_args_list[0].args[0],pending)
+        self.assertEqual(send.call_args_list[1].args[0],pending)
+        self.assertEqual(pending['robotId'],robot)
+        self.assertEqual(pending['payload']['severity'],'CRITICAL')
+        self.assertNotIn('mapId',pending['payload'])
+
+
 class VoicePipelineLatencyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wake_frame_completion_does_not_swallow_cancellation(self):
+        from mediassist.voice_wake import FRAME_BYTES, read_wake_frame
+
+        frame = asyncio.get_running_loop().create_future()
+        started = asyncio.Event()
+
+        async def readexactly(size):
+            self.assertEqual(size, FRAME_BYTES)
+            started.set()
+            return await frame
+
+        capture = asyncio.create_task(read_wake_frame(N(readexactly=readexactly)))
+        await started.wait()
+        frame.set_result(bytes(FRAME_BYTES))
+        capture.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await capture
+
     def test_noise_floor_ignores_speech_and_loud_non_speech_cannot_wake(self):
         import array,math
         from mediassist.voice_wake import WakeSegmenter,PcmConditioner,FRAME_BYTES
@@ -705,6 +815,7 @@ class VoicePipelineLatencyTests(unittest.IsolatedAsyncioTestCase):
         proc=N(stdout=Source());player=N(cfg={'device':'test'},lock=asyncio.Lock())
         ai=N(detect_wake=detect,cancel_pending=Mock())
         with patch('mediassist.voice_wake.WakeSegmenter',Segmenter),\
+             patch('mediassist.voice_keyword.load_detector',return_value=None),\
              patch('mediassist.voice_wake.shutil.which',return_value='/usr/bin/arecord'),\
              patch('mediassist.voice_wake.asyncio.create_subprocess_exec',new=AsyncMock(return_value=proc)) as spawned,\
              patch('mediassist.voice_chat.stop_process',new=AsyncMock()) as stopped:

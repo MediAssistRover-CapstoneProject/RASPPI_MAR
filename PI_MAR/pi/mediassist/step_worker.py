@@ -30,6 +30,8 @@ class StepWorker:
         self.staff_face = None
         self.navigation_audio = {}
         self.voice_publisher=None
+        self.handover_prompts = 0
+        self.unconfirmed_move_step = None
         self.cancel_settlement_at=0.
         from .voice_runtime import enabled,StatePublisher
         if enabled(cfg):
@@ -45,7 +47,12 @@ class StepWorker:
                            and getattr(self.adapter,'fall_motion_hold',None) is None
                            and not (manual and manual.manual_drive.busy(manual.gamepad)) else None)
             self.voice_publisher.publish(status or self.status(),
-                self.connection_ready and not self.shutting_down and not self.session_fault, listening_job)
+                self.connection_ready and not self.shutting_down and not self.session_fault, listening_job,
+                bool(self.handover_prompts))
+
+    def set_handover_prompt(self, active):
+        self.handover_prompts += 1 if active else -1
+        self.publish_voice_state()
 
     def advertised_capabilities(self):
         from .staff_qr import CAPABILITIES
@@ -61,7 +68,7 @@ class StepWorker:
             values.extend(CAPABILITIES)
         if getattr(self, 'staff_face', None) is not None:
             values.extend(['staff-face-verify-v1', 'secure-unlock-v1'])
-        values=list(dict.fromkeys(values))
+        values=list(dict.fromkeys([*values, 'cancel-stop-recheck-v1']))
         observer = getattr(self.adapter, 'patrol_fall_observer', None)
         if observer is not None:
             values.append('PATROL_FALL')
@@ -131,7 +138,8 @@ class StepWorker:
 
     async def command(self, command):
         validate_command(command,self.cfg["robot_id"],check_expiry=False)
-        if self.store.cached_command(command):
+        recheck = command["commandType"] == "CANCEL_STEP"
+        if self.store.cached_command(command, recheck_cancel=recheck):
             return
         validate_command(command,self.cfg["robot_id"])
         if self.shutting_down and command['commandType']=='EXECUTE_STEP':
@@ -148,6 +156,26 @@ class StepWorker:
                 else:
                     saved,status,result=previous
                     safe=status in ('CANCELLED','SUCCEEDED','FAILED','TIMED_OUT') and result.get('physicalStopConfirmed') is True
+                    if (not safe and saved['stepType'] == 'MOVE'
+                            and self.unconfirmed_move_step == saved['jobStepId']
+                            and status in ('CANCELLED','SUCCEEDED','FAILED','TIMED_OUT','RECOVERY_REQUIRED')
+                            and self.active is None and not self.shutting_down
+                            and self.adapter.mapping is None
+                            and getattr(self.adapter, 'fall_motion_hold', None) is None):
+                        manual = self.manual_context()
+                        if not manual or not manual.manual_drive.busy(manual.gamepad):
+                            try:
+                                safe = (await self.adapter.stop()) is True
+                            except Exception as error:
+                                logging.warning('CANCEL_STOP_RECHECK_FAILED code=%s',
+                                                getattr(error, 'code', type(error).__name__))
+                            if safe:
+                                self.unconfirmed_move_step = None
+                                if status == 'RECOVERY_REQUIRED':
+                                    status = 'FAILED'
+                                self.store.finish(saved, status, {
+                                    **result, 'status': status, 'physicalStopConfirmed': True})
+                                self.request_heartbeat()
                     self.receipt(command,safe,saved,status=status,physicalStopConfirmed=safe,
                                  **({} if safe else {'errorCode':'STOP_NOT_CONFIRMED'}))
                 return
@@ -308,6 +336,8 @@ class StepWorker:
                     "physicalStopConfirmed":stop_confirmed,
                     "actuatorPositionVerified":False if step["stepType"]=="CONTROL_HARDWARE" else None}
             self.last_result=result
+            if step["stepType"] == "MOVE":
+                self.unconfirmed_move_step = None if stop_confirmed is True else step["jobStepId"]
             self.store.finish(step,status,result)
             self.store.emit("STEP_RESULT" if status=="SUCCEEDED" else "STEP_ERROR",
                 {"status":status,"result":data,"errorCode":error,"retryable":False,
@@ -331,6 +361,8 @@ class StepWorker:
                 "FAILED" if stopped_failure else "RECOVERY_REQUIRED")
         result={"status":status,"errorCode":reason,"physicalStopConfirmed":stopped}
         self.last_result=result
+        if step["stepType"] == "MOVE":
+            self.unconfirmed_move_step = None if stopped else step["jobStepId"]
         self.store.finish(step,status,result)
         self.active=None
         self.store.emit("STEP_ERROR",{**result,"retryable":False,"details":{"code":reason}},step)

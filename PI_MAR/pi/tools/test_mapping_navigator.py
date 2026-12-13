@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock,Mock,patch
 ROOT=Path(__file__).resolve().parents[2];sys.path.insert(0,str(ROOT/'pi'))
 from mediassist.mapping_navigator import MappingNavigator,translation_sweep_clear,rotation_sweep_clear
 from mediassist.contracts import StepError
+from mediassist.motion_braking import limit_velocity,mapping_escape_matches
 
 def pose_message():return N(header=N(frame_id='',stamp=None),pose=N(position=N(x=0.,y=0.),orientation=N(z=0.,w=1.)))
 
@@ -151,6 +152,122 @@ class NavigatorTests(unittest.IsolatedAsyncioTestCase):
             self.navigator.record_trail('scan-session',dict(x_m=x,y_m=0.,yaw_rad=0.),10.+index)
         return snapshot,view
 
+    def passage_fixture(self):
+        from mediassist.frontier_mapping import FrontierWorker
+        from mediassist.mapping_doorway import find_passage
+        snapshot, _ = self.room_exit_fixture()
+        self.exploration = FrontierWorker(self.exploration.cfg)
+        self.exploration.reset('door-test')
+        self.navigator = MappingNavigator(self.adapter, self.exploration)
+        route = [(i*.025, 0.) for i in range(41)]
+        door = find_passage(snapshot, self.pose, route, self.exploration.cfg)
+        self.assertIsNotNone(door)
+        self.plan['goal']['frontier_anchor'] = (1.2, 0.)
+        self.plan.update(passage=door, path=route)
+        return door, snapshot
+
+    async def test_exit_latches_far_side_until_the_entire_footprint_crosses(self):
+        door, snapshot = self.passage_fixture()
+        self.assertTrue(door.clear_on(snapshot, self.pose, self.exploration.cfg))
+        with patch.dict(sys.modules, self.modules):
+            _, reason = await self.navigator.tick(self.plan, self.pose, 10.)
+            self.assertEqual(reason, 'MAPPING_EXIT_TO_HALL')
+            request = self.adapter.nav.send_goal_async.call_args.args[0]
+            self.assertAlmostEqual(request.pose.pose.position.x, door.landing[0])
+            self.assertNotEqual(door.waypoint(), self.plan['goal'])
+            partial = dict(self.pose, x_m=door.center[0]+.08)
+            alternative = dict(goal=dict(x_m=0., y_m=1., yaw_rad=0.))
+            self.assertFalse(await self.navigator.retarget_observed(alternative, snapshot, partial, 12.))
+            await self.navigator.tick(alternative, partial, 12.)
+            self.assertIs(self.navigator.passage, door)
+            self.adapter.stop.assert_not_awaited()
+            self.adapter.nav.send_goal_async.assert_called_once()
+            velocity, reason = await self.navigator.tick({}, door.waypoint(), 13.)
+        self.assertEqual((velocity, reason), ((0.,0.,0.), 'ROOM_EXIT_CLEARED'))
+        self.adapter.stop.assert_awaited_once()
+        self.assertFalse(self.navigator.active)
+        self.assertTrue(self.exploration.replan)
+        self.assertFalse(self.exploration.deferred)
+
+    async def test_door_appearing_en_route_only_replaces_a_stalled_same_cluster(self):
+        door, _ = self.passage_fixture()
+        with patch.dict(sys.modules, self.modules):
+            await self.navigator.tick(dict(goal=self.plan['goal']), self.pose, 10.)
+            await self.navigator.tick(self.plan, self.pose, 10.5)
+            other = dict(self.plan, goal=dict(self.plan['goal'], frontier_anchor=(0., 2.)))
+            await self.navigator.tick(other, self.pose, 11.2)
+            self.adapter.stop.assert_not_awaited()
+            _, reason = await self.navigator.tick(self.plan, self.pose, 11.3)
+            self.assertEqual(reason, 'REPLANNING_EXIT_APPROACH')
+            self.adapter.stop.assert_awaited_once()
+            self.assertTrue(self.exploration.replan)
+            self.assertFalse(self.navigator.active)
+            await self.navigator.tick(self.plan, self.pose, 11.5)
+            self.assertIs(self.navigator.passage, door)
+
+    async def test_unavailable_server_leaves_no_exit_on_restart(self):
+        self.passage_fixture()
+        self.adapter.nav.server_is_ready.return_value = False
+        with patch.dict(sys.modules, self.modules):
+            with self.assertRaisesRegex(StepError, 'NAV2_MAPPING_NOT_READY'):
+                await self.navigator.tick(self.plan, self.pose, 10.)
+            self.assertIsNone(self.navigator.passage)
+            self.assertFalse(self.navigator.active)
+            self.adapter.nav.server_is_ready.return_value = True
+            _, reason = await self.navigator.tick(dict(goal=self.plan['goal']), self.pose, 11.)
+        self.assertEqual(reason, 'FOLLOW_FRONTIER_NAV2')
+        self.assertEqual(self.navigator.target, self.plan['goal'])
+
+    async def test_rejection_defers_the_original_cluster_without_pinning_a_goal(self):
+        door, _ = self.passage_fixture()
+        self.handle.accepted = False
+        with patch.dict(sys.modules, self.modules):
+            _, reason = await self.navigator.tick(self.plan, self.pose, 10.)
+        self.assertEqual(reason, 'FRONTIER_CLUSTER_DEFERRED')
+        self.assertIsNone(self.navigator.passage)
+        self.assertFalse(self.navigator.active)
+        self.assertEqual(self.exploration.blocked_passages, [(door, 40.)])
+        self.assertEqual(self.exploration.deferred[0][0], (1.2, 0.))
+        self.assertIn('REPLANNING_REJECTED_FRONTIER', self.adapter.node.get_logger().warning.call_args.args[0])
+
+    async def test_nav2_success_short_of_the_door_is_not_a_completed_exit(self):
+        door, _ = self.passage_fixture()
+        with patch.dict(sys.modules, self.modules):
+            await self.navigator.tick(self.plan, self.pose, 10.)
+            self.result.set_result(N(status=4))
+            velocity, reason = await self.navigator.tick({}, dict(self.pose, x_m=door.center[0]), 11.)
+        self.assertEqual((velocity, reason), ((0.,0.,0.), 'FRONTIER_CLUSTER_DEFERRED'))
+        self.assertEqual(self.exploration.deferred[0][0], self.plan['goal']['frontier_anchor'])
+        self.assertEqual(self.exploration.blocked_passages, [(door, 41.)])
+        self.assertIn('ROOM_EXIT_SHORT_OF_CLEARANCE', self.adapter.node.get_logger().warning.call_args.args[0])
+
+    async def test_doorway_blocked_after_start_needs_stop_ack_and_defers_original_group(self):
+        door, snapshot = self.passage_fixture()
+        with patch.dict(sys.modules, self.modules):
+            await self.navigator.tick(self.plan, self.pose, 10.)
+            raw = bytearray(snapshot['data'])
+            raw[40*100+32] = 100
+            self.assertFalse(door.clear_on({**snapshot, 'data':bytes(raw)}, self.pose, self.exploration.cfg))
+            self.navigator.note_velocity_limit((.1,0.,0.), (0.,0.,0.), 10.1)
+            velocity, reason = await self.navigator.tick({}, self.pose, 11.7)
+        self.assertEqual((velocity, reason), ((0.,0.,0.), 'FRONTIER_CLUSTER_DEFERRED'))
+        self.assertFalse(self.navigator.active)
+        self.assertFalse(self.navigator.side_pending)
+        self.adapter.stop.assert_awaited_once()
+        self.assertEqual(self.exploration.deferred[0][1], (1.,0.))
+        self.assertIn('REPLANNING_BLOCKED_FRONTIER', self.adapter.node.get_logger().warning.call_args.args[0])
+
+    async def test_unconfirmed_exit_stop_cannot_reassign_the_cluster(self):
+        door, _ = self.passage_fixture()
+        with patch.dict(sys.modules, self.modules):
+            await self.navigator.tick(self.plan, self.pose, 10.)
+            self.adapter.stop.return_value = False
+            with self.assertRaisesRegex(StepError, 'GOAL_STOP_UNCONFIRMED'):
+                await self.navigator.tick({}, door.waypoint(), 11.)
+        self.assertFalse(self.exploration.deferred)
+        self.assertFalse(self.exploration.replan)
+        self.adapter.nav.send_goal_async.assert_called_once()
+
     def test_trail_escape_crosses_door_in_one_recovery_then_replans(self):
         snapshot,view = self.room_exit_fixture()
         self.adapter.odom_twist_sample=((0.,0.,0.),19.)
@@ -162,19 +279,59 @@ class NavigatorTests(unittest.IsolatedAsyncioTestCase):
             velocity=self.navigator.sideways_velocity({**self.pose,'x_m':x},19.+idx,snapshot,view)
             if idx<9:
                 self.assertLess(velocity[0],0.)
-                self.assertGreaterEqual(velocity[0],-.08)
+                self.assertGreaterEqual(velocity[0],-.150000001)
                 self.assertEqual(velocity[1:],(0.,0.))
             else:
                 self.assertEqual(velocity,(0.,0.,0.))
         self.assertIsNone(self.navigator.egress)
         self.assertEqual(self.navigator.recovery_reason,'ROOM_EXIT_REPLAN')
 
-    def test_trail_escape_uses_available_speed_only_with_room_and_zero_yaw(self):
+    def test_trail_escape_uses_full_checked_speed_without_requiring_full_turn(self):
         snapshot,view=self.room_exit_fixture()
         pose={**self.pose,'x_m':.72}
         self.assertTrue(self.navigator.try_trail_escape(pose,19.,snapshot,view,(.72,0.,0.)))
-        self.assertEqual(self.navigator.trail_velocity(pose,19.,snapshot,view),(-.08,0.,0.))
-        self.assertEqual(self.navigator.trail_velocity(pose,19.,snapshot,{**view,'rotation_clear':True}),(-.10,0.,0.))
+        for scan in (view,{**view,'rotation_clear':True}):
+            x,y,z=self.navigator.trail_velocity(pose,19.,snapshot,scan)
+            self.assertAlmostEqual(x,-.15)
+            self.assertEqual((y,z),(0.,0.))
+        self.exploration.cfg['max_reverse_mps']=.12
+        self.assertAlmostEqual(self.navigator.trail_velocity(pose,19.,snapshot,view)[0],-.12)
+
+    def test_mapping_escape_uses_the_higher_cap_only_for_a_matching_straight_lease(self):
+        _,view=self.room_exit_fixture()
+        profile={**self.exploration.cfg,'scan_max_age_sec':.4}
+        view={**view,'nearest_lidar_m':.106,'obstacle_points':[(.106,0.)]}
+        away=(-.10,0.,0.)
+        self.assertFalse(mapping_escape_matches(away,None))
+        self.assertFalse(mapping_escape_matches(away,[.10,0.,0.]))
+        self.assertFalse(mapping_escape_matches(away,[-.10,0.,.10]))
+        self.assertTrue(mapping_escape_matches(away,list(away)))
+        self.assertEqual(limit_velocity(away,view,.05,profile)[0],(0.,0.,0.))
+        self.assertEqual(limit_velocity(away,view,.05,profile,mapping_escape=True),(away,'LIDAR_PADDING_ESCAPE'))
+
+        for velocity,scan,age in (((.10,0.,0.),view,.05), (away,view,.41),
+                (away,{**view,'obstacle_points':[(.10,0.)]},.05),
+                (away,{**view,'obstacle_points':[(.106,0.),(-.19,0.)]},.05)):
+            self.assertEqual(limit_velocity(velocity,scan,age,profile,mapping_escape=True)[0],(0.,0.,0.))
+
+    def test_trail_corner_is_not_cut_to_keep_full_speed(self):
+        snapshot,view=self.room_exit_fixture()
+        points=[(.40,.08),(.48,.08),(.56,.08),(.64,.08),(.64,0.)]
+        self.navigator.trail=[(point,point) for point in points]
+        pose={**self.pose,'x_m':.72}
+        self.assertTrue(self.navigator.try_trail_escape(pose,19.,snapshot,view,(.72,0.,0.)))
+        x,y,z=self.navigator.trail_velocity(pose,19.,snapshot,view)
+        self.assertAlmostEqual(x,-.072)
+        self.assertEqual((y,z),(0.,0.))
+
+    def test_sensor_hold_pauses_room_exit_budget(self):
+        snapshot,view=self.room_exit_fixture()
+        pose={**self.pose,'x_m':.72}
+        self.assertTrue(self.navigator.try_trail_escape(pose,19.,snapshot,view,(.72,0.,0.)))
+        self.navigator.egress['progress_at']=18.1
+        self.navigator.resume_after_sensor_hold(19.1,19.8)
+        self.adapter.odom_pose_sample=((.72,0.,0.),19.8)
+        self.assertAlmostEqual(self.navigator.trail_velocity(pose,19.8,snapshot,view)[0],-.15)
 
     def test_old_route_is_rechecked_when_a_new_obstacle_or_tf_jump_appears(self):
         for change,reason in ('obstacle','ROOM_EXIT_TRAIL_BLOCKED'),('tf','ROOM_EXIT_POSE_CHANGED'):

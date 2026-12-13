@@ -36,6 +36,79 @@ POSE=dict(x_m=2.05,y_m=2.55,yaw_rad=0.)
 
 
 class FrontierTests(unittest.TestCase):
+    def test_deferred_frontier_skips_whole_edge_until_another_cluster_is_available(self):
+        cfg = profile()
+        cfg.update(frontier_controller='nav2', visit_known_space=False)
+        snapshot = room(True)
+        goal = plan(snapshot, POSE, cfg)['goal']
+        point = goal['x_m'], goal['y_m']
+        cfg.update(_deferred_clusters=[(goal['frontier_anchor'], point)], _excluded_goals=[point])
+        paused = plan(snapshot, POSE, cfg)
+        self.assertEqual((paused['state'], paused['reason']), ('BLOCKED', 'FRONTIER_CLUSTER_DEFERRED'))
+        self.assertTrue(paused['seed_body_clear'])
+        self.assertEqual(paused['frontier_count'], 1)
+        self.assertIsNone(paused['goal'])
+
+        raw = bytearray(snapshot['data'])
+        for row in range(18, 32):
+            raw[row*50+4] = 255
+        alternative = plan({**snapshot, 'data': bytes(raw)}, POSE, cfg)
+        self.assertEqual(2, alternative['frontier_count'])
+        self.assertLess(alternative['goal']['x_m'], POSE['x_m'])
+
+    def test_deferred_unanchored_visit_suppresses_nearby_goals_and_false_completion(self):
+        cfg = profile()
+        cfg.update(frontier_controller='nav2', visit_known_space=True)
+        snapshot = room()
+        first = plan(snapshot, POSE, cfg)['goal']
+        point = first['x_m'], first['y_m']
+        cfg['_deferred_clusters'] = [(point, point)]
+        alternative = plan(snapshot, POSE, cfg)
+        new_goal = alternative['goal']
+        self.assertGreaterEqual(math.dist(point, (new_goal['x_m'], new_goal['y_m'])), 2*alternative['body_radius_m'])
+        cfg['_visited_poses'] = [(x/10, y/10) for x in range(5, 46, 4) for y in range(5, 46, 4)]
+        self.assertEqual(plan(snapshot, POSE, cfg)['reason'], 'FRONTIER_CLUSTER_DEFERRED')
+        cfg['_deferred_clusters'] = []
+        self.assertEqual(plan(snapshot, POSE, cfg)['state'], 'NO_FRONTIERS')
+
+    def test_refinement_uses_only_safe_unvisited_views_of_visible_short_edges(self):
+        cfg = profile()
+        cfg.update(frontier_controller='nav2', visit_known_space=True, visit_radius_m=.4, stop_margin_m=.01,
+                   footprint=dict(front=.109, rear=.184, left=.086, right=.086))
+        pose = dict(x_m=.55, y_m=1.05, yaw_rad=0.)
+        width, height = 100, 84
+        raw = bytearray(width * height)
+        for i in range(len(raw)):
+            if i % width in (0, width-1) or i // width in (0, height-1):
+                raw[i] = 100
+        snapshot = dict(width=width, height=height, resolution=.025, origin=[0.,0.,0.], frame_id='map')
+        for size, expected in ((1, 'VISIT_UNTRAVERSED_FREE_SPACE'), (3, 'REOBSERVE_SMALL_EDGE'), (8, 'APPROACH_FRONTIER')):
+            for y in range(40, 40+size):
+                raw[y*width+98] = 255
+            snapshot['data'] = bytes(raw)
+            result = plan(snapshot, pose, cfg)
+            self.assertEqual(result['reason'], expected)
+            if size == 3:
+                view = result['goal']
+                self.assertGreater(view['x_m'], 1.8)
+                index = int(view['y_m']/.025)*width + int(view['x_m']/.025)
+                self.assertEqual(result['planning_grid']['safe'][index], 1)
+                self.assertEqual(result['frontier_count'], 0)
+                self.assertEqual(plan(snapshot, pose, {**cfg, 'visit_known_space':False})['state'], 'NO_FRONTIERS')
+                deferred = [((2.44, 1.04), (view['x_m'], view['y_m']))]
+                alternative = plan(snapshot, pose, {**cfg, '_deferred_clusters':deferred})
+                self.assertEqual(alternative['reason'], 'VISIT_UNTRAVERSED_FREE_SPACE')
+                # A thin pocket connected through a distant opening is close
+                # in map coordinates, but the wall blocks the local scan.
+                partition = bytearray(raw)
+                for row in range(1, 76):
+                    partition[row*width+80] = 100
+                hidden = plan({**snapshot, 'data':bytes(partition)}, pose, cfg)
+                self.assertEqual(hidden['reason'], 'VISIT_UNTRAVERSED_FREE_SPACE')
+                visited = [(x/10, y/10) for x in range(1, 25, 2) for y in range(1, 21, 2)]
+                self.assertEqual(plan(snapshot, pose, {**cfg, '_visited_poses':visited})['state'], 'NO_FRONTIERS')
+            self.assertEqual(snapshot['data'], bytes(raw))
+
     def test_nav2_frontier_uses_oriented_body_in_a_narrow_observed_corridor(self):
         from mediassist.footprint import body_clear
         w,h=100,30;raw=bytearray([255]*(w*h))
@@ -304,6 +377,25 @@ class FrontierTests(unittest.TestCase):
 
 
 class AsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cluster_cooldown_rejects_pending_plan_survives_timeout_and_expires(self):
+        cfg = profile()
+        cfg.update(frontier_controller='nav2', visit_known_space=False)
+        worker = FrontierWorker(cfg)
+        snapshot = room(True)
+        worker.poll(snapshot, POSE, 1, 1., fixtures.RUN, 10., 1.)
+        old = await worker.task
+        worker.defer_cluster(old['goal'], 1., ttl=5.)
+        self.assertEqual(worker.poll(snapshot, POSE, 2, 1.1, fixtures.RUN, 10.1, 1.), (None, None))
+        self.assertEqual((await worker.task)['reason'], 'FRONTIER_CLUSTER_DEFERRED')
+        worker.reset('same-map', keep_visited=True)
+        worker.poll(snapshot, POSE, 3, 4., 'same-map', 0., 0.)
+        self.assertEqual((await worker.task)['reason'], 'FRONTIER_CLUSTER_DEFERRED')
+        worker.poll(snapshot, POSE, 4, 6., 'same-map', 2., 0.)
+        self.assertEqual((await worker.task)['reason'], 'APPROACH_FRONTIER')
+        worker.defer_cluster(old['goal'], 7.)
+        worker.reset('new-map')
+        self.assertFalse(worker.deferred)
+
     async def test_rejected_goal_during_pending_plan_replans_without_false_timeout(self):
         worker=FrontierWorker(profile());worker.run=fixtures.RUN
         pending=asyncio.get_running_loop().create_future();worker.task=pending;worker.submitted_at=10.
@@ -400,11 +492,26 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r['state'],'FRONTIERS_PRESENT')
         worker.reset('new-run');self.assertIsNone(worker.tracker.result)
 
-    async def test_slow_planner_stops_without_blocking_control_loop(self):
+    async def test_slow_planner_waits_without_starting_a_duplicate_and_has_a_hard_limit(self):
         worker=FrontierWorker(profile());pending=asyncio.get_running_loop().create_future()
         worker.run=fixtures.RUN;worker.task=pending;worker.submitted_at=0.
-        r,error=worker.poll(room(),POSE,1,3.1,fixtures.RUN,30.,1.)
-        self.assertEqual(error,'EXPLORATION_PLAN_TIMEOUT');pending.cancel()
+        self.assertEqual(worker.poll(room(),POSE,1,3.1,fixtures.RUN,30.,1.),(None,None))
+        self.assertIs(worker.task,pending)
+        self.assertEqual(worker.poll(room(),POSE,1,6.01,fixtures.RUN,33.,1.),(None,'EXPLORATION_PLAN_TIMEOUT'))
+        pending.cancel()
+
+    async def test_late_result_retries_once_on_a_current_map(self):
+        worker=FrontierWorker(profile());pending=asyncio.get_running_loop().create_future()
+        worker.run=fixtures.RUN;worker.task=pending;worker.submitted_at=0.
+        pending.set_result(plan(room(True),POSE,worker.cfg))
+        self.assertEqual(worker.poll(room(True),POSE,2,3.1,fixtures.RUN,30.,1.),(None,None))
+        self.assertTrue(worker.late_retry)
+        self.assertIsNot(worker.task,pending)
+        await worker.task
+        result,error=worker.poll(room(True),POSE,3,3.2,fixtures.RUN,31.,1.)
+        self.assertIsNone(error)
+        self.assertEqual(result['state'],'FRONTIERS_PRESENT')
+        self.assertFalse(worker.late_retry)
 
     async def test_mapping_loop_publishes_zero_and_complete_flag_only_for_fresh_confirmed_map(self):
         fixture=fixtures.MappingIntegrationTests();item,_=fixture.manager()
@@ -423,6 +530,51 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(item.state['autonomy']['coverage_complete'])
         self.assertEqual(item.velocity.publish.call_args.args[0].linear.x,0.)
         self.assertFalse(item.adapter.lease_message.call_args.args[0])
+
+    async def test_return_detects_updated_map_and_keeps_session_open(self):
+        fixture=fixtures.MappingIntegrationTests();item,_=fixture.manager()
+        item.auto=AutoMapper(profile())
+        item.auto.cfg.update(frontier_controller='nav2',stop_on_return=True)
+        item.auto.accept(dict(action='START',runId=fixtures.RUN,maxDurationSec=180,stopOnReturn=True),9.9,POSE,1.)
+        item.auto_selected=True
+        item.auto.departed=True
+        item.auto.complete_frontier_coverage({**POSE,'x_m':3.},True)
+        worker=FrontierWorker(item.auto.cfg);worker.run=fixtures.RUN
+        worker.tracker.complete=True;worker.tracker.result=plan(room(),POSE,item.auto.cfg)
+        worker.poll=Mock(return_value=(None,None))
+        item.exploration=worker;item.revision=10;item.grid=(room(True),10.)
+        item.navigator=NS(active=True,target=None,egress=None,side=None,record_trail=Mock())
+        async def stop():item.navigator.active=False
+        item.navigator.stop=AsyncMock(side_effect=stop)
+        item.adapter.telemetry=lambda:{'odom_speed':{'age_sec':.01},'map_pose':{'fresh':True,'value':POSE},'gate':{'value':{'reason':'CLEAR'}}}
+        def twist():return NS(linear=NS(x=0.,y=0.,z=0.),angular=NS(x=0.,y=0.,z=0.))
+        with patch('mediassist.mapping.time.monotonic',return_value=10.),patch.dict(sys.modules,{'geometry_msgs.msg':NS(Twist=twist)}):
+            await item.tick(True,True)
+        item.navigator.stop.assert_awaited()
+        worker.poll.assert_called_once()
+        self.assertEqual(item.auto.phase,'RUNNING')
+        self.assertFalse(item.auto.returning)
+        self.assertFalse(item.state['autonomy']['coverage_complete'])
+        self.assertNotEqual(item.state['autonomy']['exploration']['state'],'COMPLETE')
+        self.assertTrue(item.state['session_open'])
+
+    async def test_restart_after_time_limit_reuses_visited_floor_in_same_session(self):
+        from uuid import uuid4
+        fixture=fixtures.MappingIntegrationTests();item,packets=fixture.manager()
+        worker=FrontierWorker(item.auto.cfg);item.exploration=worker
+        options=dict(action='START',runId=fixtures.RUN,maxDurationSec=180,stopOnReturn=False)
+        packet=packets.stop_packet(durationMs=900,autonomy=options)
+        with patch('mediassist.mapping.time.monotonic',return_value=10.):
+            item.receive_control(packet,packet['transportSessionId'],True,True)
+            worker.visited=[(2.,2.)]
+            item.auto.stop('TIME_LIMIT')
+            packet=packets.stop_packet(sequenceNo=2,durationMs=900,autonomy={**options,'runId':str(uuid4())})
+            item.receive_control(packet,packet['transportSessionId'],True,True)
+            self.assertEqual(worker.visited,[(2.,2.)])
+            item.auto.stop('OPERATOR_STOP')
+            packet=packets.stop_packet(sequenceNo=3,durationMs=900,autonomy={**options,'runId':str(uuid4())})
+            item.receive_control(packet,packet['transportSessionId'],True,True)
+            self.assertEqual(worker.visited,[])
 
 
 if __name__=='__main__':unittest.main()

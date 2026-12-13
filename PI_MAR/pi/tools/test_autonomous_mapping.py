@@ -122,6 +122,19 @@ class AutonomyTests(unittest.TestCase):
         self.assertGreater(self.current(.45,view={**CLEAR,'scan_stamp_ns':13},gate={'reason':'NO_LEASE'})[0],0.)
         self.assertIsNone(self.auto.scan_hold_at)
 
+    def test_frontier_stale_scan_holds_wheels_and_requires_fresh_frames(self):
+        self.auto.cfg.update(exploration_mode='frontier',frontier_controller='nav2')
+        self.start()
+        self.assertEqual(self.current(.1,view={**CLEAR,'scan_stamp_ns':10},age=.41),(0.,0.))
+        self.assertEqual(self.auto.reason,'WAITING_FOR_LIDAR_REFRESH')
+        self.assertEqual(self.auto.phase,'RUNNING')
+        for now,stamp in ((.2,11),(.25,11),(.3,12)):
+            self.assertEqual(self.current(now,view={**CLEAR,'scan_stamp_ns':stamp}),(0.,0.))
+        self.assertGreater(self.current(.4,view={**CLEAR,'scan_stamp_ns':13})[0],0.)
+        self.assertIsNone(self.auto.scan_hold_at)
+        self.assertEqual(self.current(.5,view={**CLEAR,'scan_stamp_ns':13},age=1.01),(0.,0.))
+        self.assertEqual(self.auto.reason,'LIDAR_STALE')
+
     def test_frontier_coverage_hold_does_not_relax_hard_stop_conditions(self):
         incomplete={'valid':False,'reason':'LIDAR_COVERAGE_NOT_READY','scan_stamp_ns':10}
         for changes,time_after,reason in (({'view':incomplete},.72,'LIDAR_COVERAGE_NOT_READY'),
@@ -182,19 +195,22 @@ class AutonomyTests(unittest.TestCase):
         self.assertEqual(self.auto.reason,'RETURNED_TO_START')
         self.assertFalse(self.auto.status(100)['coverage_complete'])
 
-    def test_nav2_frontier_crossing_start_does_not_finish_before_coverage(self):
-        self.auto.cfg.update(exploration_mode='frontier',frontier_controller='nav2',
-                             stop_on_return=True,min_return_sec=.1,min_return_travel_m=1.)
-        self.start()
-        for i in range(1,17):
-            now=i*.2
-            self.auto.accept({**self.message,'action':'RENEW'},now,POSE,.9)
-            x=i*.1 if i<=8 else (16-i)*.1
-            self.current(now,pose={**POSE,'x_m':x},hold=True)
-        self.assertGreater(self.auto.travel,1.)
-        self.assertTrue(self.auto.departed)
-        self.assertEqual(self.auto.phase,'RUNNING')
-        self.assertFalse(self.auto.status(3.2)['coverage_complete'])
+    def test_frontier_crossing_start_does_not_finish_before_coverage(self):
+        for controller in ('nav2','reactive'):
+            with self.subTest(controller=controller):
+                self.setUp()
+                self.auto.cfg.update(exploration_mode='frontier',frontier_controller=controller,
+                                     stop_on_return=True,min_return_sec=.1,min_return_travel_m=1.)
+                self.start()
+                for i in range(1,17):
+                    now=i*.2
+                    self.auto.accept({**self.message,'action':'RENEW'},now,POSE,.9)
+                    x=i*.1 if i<=8 else (16-i)*.1
+                    self.current(now,pose={**POSE,'x_m':x},hold=True)
+                self.assertGreater(self.auto.travel,1.)
+                self.assertTrue(self.auto.departed)
+                self.assertEqual(self.auto.phase,'RUNNING')
+                self.assertFalse(self.auto.status(3.2)['coverage_complete'])
 
     def test_nav2_returns_after_coverage_without_requiring_final_yaw(self):
         self.auto.cfg.update(exploration_mode='frontier',frontier_controller='nav2',
@@ -300,6 +316,49 @@ class MappingIntegrationTests(unittest.IsolatedAsyncioTestCase):
             'gate':{'value':'{"reason":"CLEAR"}'}}
         return item,fixture
 
+    async def test_partial_scan_can_start_and_renew_but_only_three_good_scans_release_wheels(self):
+        from unittest.mock import AsyncMock, Mock, patch
+        from mediassist.autonomous_mapping import track_coverage_recovery
+        from mediassist.frontier_mapping import FrontierWorker
+        from mediassist.mapping_navigator import MappingNavigator
+        item,fixture=self.manager()
+        item.auto.cfg.update(exploration_mode='frontier',frontier_controller='nav2')
+        item.exploration=FrontierWorker(item.auto.cfg)
+        item.exploration.poll=Mock(return_value=(None,None))
+        item.navigator=MappingNavigator(item.adapter,item.exploration)
+        item.navigator.target={'x_m':1.}
+        item.navigator.stop=AsyncMock()
+        item.navigator.tick=AsyncMock(return_value=((.10,0.,0.),'FOLLOW_FRONTIER_NAV2'))
+        item.adapter.node.get_logger=Mock()
+        options=dict(action='START',runId=RUN,maxDurationSec=180,stopOnReturn=False)
+        def frame(index,valid):
+            now=10+index*.1
+            view=({**CLEAR,'obstacle_points':[],'nearest_lidar_m':2.} if valid>=80 else
+                  dict(valid=False,reason='LIDAR_COVERAGE_NOT_READY',samples=100,valid_samples=valid))
+            view['scan_stamp_ns']=round(now*1e9)
+            track_coverage_recovery(view,item.auto_scan[0],.4)
+            item.auto_scan=view,now
+            return now
+        def twist():
+            return SimpleNamespace(linear=SimpleNamespace(x=0.,y=0.,z=0.),angular=SimpleNamespace(z=0.))
+        ratios=[60,79,80,81,78,80,80,60,79,80,80,79,80,80,80]
+        item.adapter.clear_navigation_velocity=Mock()
+        with patch('mediassist.mapping.time.monotonic') as clock, patch.dict(sys.modules,{
+                'geometry_msgs.msg': SimpleNamespace(Twist=twist)}):
+            for i,ratio in enumerate(ratios):
+                clock.return_value=frame(i,ratio)
+                if i%4==0:
+                    options['action']='START' if i==0 else 'RENEW'
+                    packet=fixture.stop_packet(sequenceNo=i+1,durationMs=900,autonomy=dict(options))
+                    item.receive_control(packet,packet['transportSessionId'],True,True)
+                await item.tick(True,True)
+                self.assertEqual((item.auto.phase,item.auto.run_id),('RUNNING',RUN))
+                moving=item.adapter.lease_message.call_args.args[0]
+                self.assertEqual(moving,i==len(ratios)-1)
+                if not moving:self.assertEqual(item.velocity.publish.call_args.args[0].linear.x,0.)
+            item.navigator.stop.assert_not_awaited()
+            item.navigator.tick.assert_awaited_once()
+
     async def test_pose_hold_revokes_motion_and_accepts_renewal(self):
         import sys
         from types import SimpleNamespace as NS
@@ -325,6 +384,63 @@ class MappingIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                           autonomy={**packet['autonomy'], 'action': 'RENEW'})
             item.receive_control(renewal, packet['transportSessionId'], True, True)
             self.assertEqual(item.auto.phase, 'RUNNING')
+
+    async def test_active_nav2_goal_keeps_moving_while_next_frontier_is_pending(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock, Mock, patch
+        from mediassist.mapping_navigator import MappingNavigator
+        from mediassist.frontier_mapping import FrontierWorker
+        item,_=self.manager()
+        item.auto.cfg.update(exploration_mode='frontier',frontier_controller='nav2')
+        options=dict(action='START',runId=RUN,maxDurationSec=180,stopOnReturn=False)
+        item.auto.accept(options,10.,POSE,.9);item.auto_selected=True
+        item.auto_scan=({**CLEAR,'nearest_lidar_m':3.,'obstacle_points':[]},10.)
+        item.exploration=FrontierWorker(item.auto.cfg)
+        item.exploration.poll=Mock(return_value=(None,None))
+        item.navigator=MappingNavigator(item.adapter,item.exploration)
+        item.navigator.target={'x_m':1.}
+        item.navigator.stop=AsyncMock()
+        item.navigator.tick=AsyncMock(return_value=((.10,0.,0.),'FOLLOW_FRONTIER_NAV2'))
+        item.adapter.node.get_logger=Mock()
+        def twist():return NS(linear=NS(x=0.,y=0.,z=0.),angular=NS(x=0.,y=0.,z=0.))
+        with patch('mediassist.mapping.time.monotonic',return_value=10.),patch.dict(sys.modules,{'geometry_msgs.msg':NS(Twist=twist)}):
+            await item.tick(True,True)
+        item.navigator.tick.assert_awaited_once_with({},POSE | {'map_id':None,'mapping_session_id':item.state['session_id']},10.)
+        item.navigator.stop.assert_not_awaited()
+        self.assertGreater(item.velocity.publish.call_args.args[0].linear.x,0.)
+
+    async def test_mapping_escape_lease_carries_only_the_checked_published_velocity(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock, patch
+        from mediassist.mapping_control import HolonomicRamp
+        from mediassist.mapping_navigator import MappingNavigator
+        from mediassist.frontier_mapping import FrontierWorker
+        item,_=self.manager()
+        item.auto.cfg.update(exploration_mode='frontier',frontier_controller='nav2',stop_margin_m=.01)
+        options=dict(action='START',runId=RUN,maxDurationSec=180,stopOnReturn=False)
+        item.auto.accept(options,10.,POSE,.9);item.auto_selected=True
+        item.grid=(dict(width=100,height=100,resolution=.02,origin=[-1.,-1.,0.],data=bytes(10000)),10.)
+        item.auto_scan=({**CLEAR,'nearest_lidar_m':.208,'obstacle_points':[(.208,0.)]},10.)
+        item.exploration=FrontierWorker(item.auto.cfg)
+        item.exploration.poll=Mock(return_value=(None,None))
+        item.navigator=MappingNavigator(item.adapter,item.exploration)
+        item.navigator.side=object()
+        item.navigator.sideways_velocity=Mock(return_value=(-.10,0.,0.))
+        item.holonomic_ramp=HolonomicRamp()
+        item.holonomic_ramp.value=(-.10,0.,0.);item.holonomic_ramp.at=9.95
+        item.adapter.node.get_logger=Mock()
+        def twist():return NS(linear=NS(x=0.,y=0.,z=0.),angular=NS(x=0.,y=0.,z=0.))
+        with patch('mediassist.mapping.time.monotonic',return_value=10.),patch.dict(sys.modules,{'geometry_msgs.msg':NS(Twist=twist)}):
+            await item.tick(True,True)
+            sent=item.velocity.publish.call_args.args[0]
+            self.assertEqual((sent.linear.x,sent.linear.y,sent.angular.z),(-.10,0.,0.))
+            self.assertEqual(item.adapter.lease_message.call_args.kwargs,
+                             {'mapping_escape_velocity':(-.10,0.,0.)})
+            # A physical contact cannot retain the lease for the previous command.
+            item.auto_scan=({**CLEAR,'nearest_lidar_m':.20,'obstacle_points':[(.20,0.)]},10.)
+            await item.tick(True,True)
+            self.assertFalse(item.adapter.lease_message.call_args.args[0])
+            self.assertFalse(item.adapter.lease_message.call_args.kwargs)
 
     async def test_coverage_hold_revokes_the_motion_lease_with_a_latched_nav2_goal(self):
         from types import SimpleNamespace as NS

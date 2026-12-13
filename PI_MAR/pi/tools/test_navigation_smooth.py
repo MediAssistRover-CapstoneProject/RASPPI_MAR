@@ -1,5 +1,5 @@
 """Offline saved-map regression. No ROS process, network, GPIO or motor output."""
-import asyncio,copy,math,sys,threading,unittest
+import asyncio,copy,json,math,sys,threading,unittest
 from pathlib import Path
 from types import SimpleNamespace as N
 from unittest.mock import Mock,AsyncMock,patch
@@ -14,6 +14,38 @@ import test_localization as loc
 import test_navigation_session as session
 
 class TrackingTests(unittest.TestCase):
+    def test_jump_requires_new_verified_revision_even_if_old_pose_reacquires(self):
+        a=object.__new__(RosAdapter);a.lock=threading.Lock();a.samples={}
+        a.localization_required=True
+        a.active_navigation_context={**session.CTX,'initialization_revision':2}
+        a.worker={'navigation_session':session.CTX}
+        a.cfg={'map_id':session.CTX['map_id'],'map_asset_sha256':session.CTX['map_asset_hash'],
+               'ros':{'map_frame':'map','base_frame':'base_footprint'}}
+        a.node=N(get_clock=lambda:N(now=lambda:N(nanoseconds=10_000_000_000)))
+        before=dict(a.active_navigation_context,observed_at_sec=10.,ready=False,mode='seed',
+                    reason='SCAN_MATCH_LOW',reasons=['SCAN_MATCH_LOW','POSE_JUMP'])
+        fresh={'value':{'map_id':a.cfg['map_id'],'x_m':1.,'y_m':2.,'yaw_rad':0.},'age_sec':.02,'fresh':True}
+        with patch('mediassist.navigation_session.expired',return_value=False), \
+                patch('mediassist.localization.tracking_pose',side_effect=lambda status,*_:copy.deepcopy(fresh)
+                      if status['ready'] else {'value':None,'age_sec':None,'fresh':False}):
+            a._localization_status(N(data=json.dumps({**before,'observed_at_sec':2.})))
+            self.assertFalse(hasattr(a,'pose_reseed_revision'))
+            a._localization_status(N(data=json.dumps(before)))
+            self.assertEqual(a.pose_reseed_revision,2)
+            for revision,ready,reason in ((2,True,'LOCALIZED'),(3,False,'VERIFYING'),(3,True,'TRACKING_SCAN_GRACE')):
+                a._localization_status(N(data=json.dumps({**before,'initialization_revision':revision,'ready':ready,'reason':reason})))
+                state=a.telemetry()
+                self.assertEqual(state['localization']['reason'],'POSE_RESEED_REQUIRED')
+                self.assertFalse(state['map_pose']['fresh'])
+            a._localization_status(N(data=json.dumps({**before,'initialization_revision':3,'ready':True,
+                                                       'reason':'LOCALIZED','mode':'global'})))
+            self.assertFalse(a.telemetry()['map_pose']['fresh'])
+            a._localization_status(N(data=json.dumps({**before,'initialization_revision':3,'ready':True,'reason':'LOCALIZED'})))
+            state=a.telemetry()
+            self.assertTrue(state['map_pose']['fresh'])
+            self.assertEqual(state['map_pose']['value']['initialization_revision'],3)
+            self.assertIsNone(a.pose_reseed_revision)
+
     def test_recorded_nav2_reverse_and_small_turn_reach_motor_gate(self):
         a=object.__new__(RosAdapter);a.lock=threading.Lock()
         a.nav_velocity_sample=((-0.061111111111,0.,-.075),10.)
@@ -224,7 +256,8 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):await w.publish(send)
         self.assertEqual(sent,['HEARTBEAT','STEP_RESULT','HEARTBEAT'])
 
-    async def run_move(self,blocked=lambda t:False,finish=.9,velocity=lambda t:True,context_error=False):
+    async def run_move(self,blocked=lambda t:False,finish=.9,velocity=lambda t:True,context_error=False,
+                       localization_reason=lambda t:None):
         clock=[0.];a=object.__new__(RosAdapter)
         a.cfg={'max_speed_mps':.25,'endpoints':{'endpoint':dict(x_m=0.,y_m=0.,yaw_rad=0.)}}
         a.worker={'navigation_runtime':{'enabled':True}};a.localization_required=True
@@ -240,7 +273,8 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
             if context_error and clock[0]>=.2:raise StepError('LOCALIZATION_REVISION_CHANGED')
             return not blocked(clock[0])
         a._navigation_context=context
-        a.telemetry=lambda:{'map_pose':{'fresh':not blocked(clock[0]),'value':dict(x_m=0.,y_m=0.,yaw_rad=0.)},'gate':{'age_sec':0.}}
+        a.telemetry=lambda:{'map_pose':{'fresh':not blocked(clock[0]),'value':dict(x_m=0.,y_m=0.,yaw_rad=0.)},
+                            'gate':{'age_sec':0.},'localization':{'reason':localization_reason(clock[0])}}
         a.publish_navigation_velocity=Mock(side_effect=lambda speed,**kwargs:velocity(clock[0]))
         async def sleep(_):clock[0]+=.05
         with patch.dict(sys.modules,{'nav2_msgs.action':N(NavigateToPose=N(Goal=lambda:N()))}),\
@@ -252,6 +286,14 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
         result,a=await self.run_move(blocked=lambda t:.2<=t<.45)
         self.assertTrue(result['reached']);self.assertEqual(a.nav.send_goal_async.call_count,1)
         self.assertGreater(a.hold_navigation_velocity.call_count,0)
+
+    async def test_pose_jump_stops_old_goal_before_transient_retry_window(self):
+        def reason(t):
+            self.assertLess(t,.3)
+            return 'POSE_RESEED_REQUIRED' if t>=.2 else 'LOCALIZED'
+        with self.assertRaisesRegex(StepError,'LOCALIZATION_LOST') as raised:
+            await self.run_move(localization_reason=reason)
+        self.assertEqual(raised.exception.details['causeCode'],'POSE_RESEED_REQUIRED')
     async def test_long_quality_loss_aborts_and_revision_change_cannot_resume(self):
         with self.assertRaisesRegex(StepError,'LOCALIZATION_LOST'):await self.run_move(blocked=lambda t:t>=.2,finish=10.)
         with self.assertRaisesRegex(StepError,'LOCALIZATION_REVISION_CHANGED'):await self.run_move(context_error=True)

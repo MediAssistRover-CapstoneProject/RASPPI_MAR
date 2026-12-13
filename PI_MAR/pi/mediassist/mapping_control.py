@@ -61,6 +61,11 @@ class MappingControlLease:
         mono = time.monotonic() if mono is None else mono
         return self.velocity if mono < self.deadline else (0.,0.)
 
+    def status(self, mono):
+        if not any(self.velocity):
+            return 'NO_LEASE'
+        return 'CONTROL_LEASE_ACTIVE' if mono < self.deadline else 'CONTROL_LEASE_EXPIRED'
+
 
 class VelocityRamp:
     """Smooth live nonzero setpoints; an expired/zero command always stops now."""

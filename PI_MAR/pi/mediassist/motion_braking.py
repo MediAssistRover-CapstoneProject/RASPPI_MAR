@@ -2,6 +2,9 @@
 import math
 
 
+MAPPING_ESCAPE_SPEED_MPS = .10
+
+
 def swept_turn_clear(velocity,points,footprint,margin,age):
     """Check the commanded arc until braking, rather than a full 360 circle."""
     x,y,w=velocity
@@ -77,7 +80,18 @@ def padding_escape_contacts(points,direction,footprint,margin):
         contacts.add(index)
     return contacts or None
 
-def limit_velocity(velocity,view,age,profile):
+def is_mapping_escape_velocity(velocity):
+    return (isinstance(velocity,(list,tuple)) and len(velocity)==3
+            and all(type(v) in (int,float) and math.isfinite(v) for v in velocity)
+            and abs(velocity[2])<1e-9 and 0.<math.hypot(*velocity[:2])<=MAPPING_ESCAPE_SPEED_MPS+1e-9)
+
+
+def mapping_escape_matches(velocity, authorized):
+    """The faster escape is bound to one straight command in its motion lease."""
+    return is_mapping_escape_velocity(authorized) and tuple(authorized)==velocity
+
+
+def limit_velocity(velocity,view,age,profile,*,mapping_escape=False):
     if (not view or not view.get('valid') or not math.isfinite(age)
             or not 0<=age<=profile['scan_max_age_sec']):
         return (0.,0.,0.),'BRAKING_SCAN_NOT_READY'
@@ -96,7 +110,8 @@ def limit_velocity(velocity,view,age,profile):
         # it can falsely stop a diagonal escape moving away from an obstacle.
         gap=min(gap,translation_entry(point,(ux,uy),f,margin))
     escaping=False
-    if gap==0. and profile.get('vehicle')=='rigid' and abs(z)<1e-9 and speed<=.045000001:
+    escape_cap=MAPPING_ESCAPE_SPEED_MPS if mapping_escape else .045
+    if gap==0. and profile.get('vehicle')=='rigid' and abs(z)<1e-9 and speed<=escape_cap+1e-9:
         contacts=padding_escape_contacts(points,(ux,uy),f,margin)
         if contacts:
             gap=min((translation_entry(point,(ux,uy),f,margin)

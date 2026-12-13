@@ -335,11 +335,36 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         a._cargo_translate.assert_awaited_once_with(0.,.06,{})
         self.assertEqual(a._plan.await_count,3)
 
+    async def test_second_blocked_pivot_can_reposition_again_at_the_new_pose(self):
+        a=self.adapter()
+        pivot=StepError('NAV_ABORTED',details={'navigationDiagnostic':{'phase':'PIVOT_SWEEP'}})
+        a._move_one=AsyncMock(side_effect=[pivot,pivot,{'reached':True}])
+        a.telemetry=Mock(return_value={});a._navigation_context=Mock(return_value=True)
+        a._prerequisites=AsyncMock();a._plan=AsyncMock(side_effect=['probe1','route1','probe2','route2'])
+        pose=dict(x_m=0.,y_m=0.,yaw_rad=0.)
+        a._cargo_pose.side_effect=lambda:({},pose.copy())
+        async def translate(distance,lateral,params):pose['y_m']+=lateral
+        a._cargo_translate.side_effect=translate
+        self.assertTrue((await a._move_with_path_recovery({},'A',{}))['reached'])
+        self.assertEqual(a.cargo_escape_attempts,2)
+        self.assertEqual(a._plan.await_args_list[0].kwargs['start_override']['y_m'],.06)
+        self.assertEqual(a._plan.await_args_list[2].kwargs['start_override']['y_m'],.12)
+
+    async def test_pivot_blocked_after_translation_replans_from_the_stopped_pose(self):
+        a=self.adapter();a.worker['navigation_runtime']['geometry']['profile']='bare'
+        a._move_one=AsyncMock(side_effect=[StepError('NAV_ABORTED'),{'reached':True}])
+        a.telemetry=Mock(return_value={});a._navigation_context=Mock(return_value=True)
+        a._prerequisites=AsyncMock();a._plan=AsyncMock(side_effect=['probe','new-route'])
+        a._cargo_rotate.side_effect=StepError('CARGO_ESCAPE_TURN_BLOCKED')
+        self.assertTrue((await a._move_with_path_recovery({},'A',{}))['reached'])
+        a._cargo_translate.assert_awaited_once()
+        self.assertEqual(a._plan.await_args_list[-1].kwargs,{})
+
     async def test_repeated_gate_blockage_never_repeats_physical_cargo_escape(self):
         a=self.adapter();a._move_one=AsyncMock(side_effect=[StepError('NAV_GATE_BLOCKED'),StepError('NAV_GATE_BLOCKED'),{'reached':True}])
         a.telemetry=Mock(return_value={});a._navigation_context=Mock(return_value=True);a._prerequisites=AsyncMock()
         async def replan(*args,**kw):
-            if kw.get('force_escape'):a.cargo_escape_used=True
+            if kw.get('force_escape'):a.cargo_escape_attempts=1
         a._plan_with_cargo_recovery=AsyncMock(side_effect=replan)
         a._wait_obstacle_path=AsyncMock()
         self.assertTrue((await a._move_with_path_recovery({},'A',{}))['reached'])
@@ -380,9 +405,22 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         a._wait_localization_recovery.assert_awaited_once_with('A','SENSORS_NOT_READY',30.,1)
         a._cargo_translate.assert_not_awaited()
 
+    async def test_pose_reseed_returns_stopped_attempt_to_be_without_local_motion_retry(self):
+        a=self.adapter()
+        a.telemetry=Mock(return_value={'localization':{'reason':'POSE_RESEED_REQUIRED'},'map_pose':{'fresh':False}})
+        a.stop=AsyncMock(return_value=True)
+        a._move_one=AsyncMock(side_effect=StepError('LOCALIZATION_LOST'))
+        a._wait_localization_recovery=AsyncMock()
+        with self.assertRaisesRegex(StepError,'LOCALIZATION_LOST') as raised:
+            await a._move_with_path_recovery({},'A',{})
+        self.assertEqual(raised.exception.details['causeCode'],'POSE_RESEED_REQUIRED')
+        a.stop.assert_awaited_once()
+        a._wait_localization_recovery.assert_not_awaited()
+        a._move_one.assert_awaited_once()
+
     async def test_blocked_cargo_adjustment_uses_a_normal_replan(self):
         a=self.adapter()
-        a.cargo_escape_used=True
+        a.cargo_escape_attempts=1
         a._move_one=AsyncMock(side_effect=[StepError('CARGO_REVERSE_BLOCKED'),{'reached':True}])
         a.telemetry=Mock(return_value={});a._navigation_context=Mock(return_value=True)
         a._prerequisites=AsyncMock();a._wait_obstacle_path=AsyncMock()
@@ -489,7 +527,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_spin_collision_repositions_once_then_retries_arrival(self):
         a=self.adapter()
-        a.cargo_escape_used=True
+        a.cargo_escape_attempts=1
         a.cfg['endpoints']['A']=dict(x_m=0.,y_m=0.,yaw_rad=.35)
         a._wait_arrival_pose=AsyncMock()
         a._finish_heading=AsyncMock(side_effect=[StepError('FINAL_ALIGNMENT_BLOCKED'),True])
@@ -553,6 +591,23 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await a._plan_with_cargo_recovery({},'A',{},force_escape=True),'actual')
         a._cargo_translate.assert_awaited_once_with(0.,.06,{})
         self.assertEqual(a._plan.await_args_list[-1].kwargs,{})
+
+    async def test_live_rejection_before_motion_tries_a_different_direction(self):
+        a=self.adapter();a._plan=AsyncMock(side_effect=['left','right','actual'])
+        a._cargo_translate.side_effect=[StepError('CARGO_REVERSE_BLOCKED',details={'motion_issued':False}),None]
+        self.assertEqual(await a._plan_with_cargo_recovery({},'A',{},force_escape=True),'actual')
+        self.assertEqual([call.args[:2] for call in a._cargo_translate.await_args_list],[(0.,.06),(0.,-.06)])
+        self.assertEqual(a.cargo_escape_attempts,1)
+
+    async def test_escape_started_or_stop_unconfirmed_never_switches_direction(self):
+        for code in ('CARGO_REVERSE_BLOCKED','GOAL_STOP_UNCONFIRMED'):
+            with self.subTest(code=code):
+                a=self.adapter();a._plan=AsyncMock(return_value='virtual')
+                a._cargo_translate.side_effect=StepError(code,details={'motion_issued':True})
+                with self.assertRaisesRegex(StepError,code):
+                    await a._plan_with_cargo_recovery({},'A',{},force_escape=True)
+                self.assertEqual(a.cargo_escape_attempts,1)
+                a._cargo_translate.assert_awaited_once()
 
     async def test_recovery_chooses_right_when_left_is_blocked_and_preserves_heading(self):
         a=self.adapter();a._plan=AsyncMock(side_effect=['virtual','actual'])

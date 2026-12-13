@@ -3,6 +3,11 @@ import math,time
 from pathlib import Path
 from .contracts import StepError
 from .footprint import cached_body_clear as body_clear
+from .motion_braking import MAPPING_ESCAPE_SPEED_MPS
+
+
+ROOM_EXIT_SPEED_MPS = .15
+ROOM_EXIT_LOOKAHEAD_M = .25
 
 
 def frontier_replan_delay(cfg):
@@ -30,15 +35,20 @@ def frontier_is_observed(snapshot, anchor):
                for value in data[row*width+left:row*width+right+1])
 
 
-def translation_sweep_clear(snapshot,pose,view,footprint,margin,translation,zones=None):
-    """Check a short fixed-yaw segment against observed grid and raw scan."""
+def translation_sweep_clear(snapshot,pose,view,footprint,margin,translation,zones=None,*,max_length=.15,allow_padding_escape=True):
+    """Check a fixed-yaw segment against observed grid and raw scan."""
     points=view.get('obstacle_points')
     dx,dy=translation;length=math.hypot(dx,dy)
-    if points is None or not 0.<length<=.150000001:
+    if points is None or not 0.<length<=max_length+1e-9:
         return False
     steps=max(1,math.ceil(length/.01));bound=length/steps/2.
     # Half-step padding covers the space between sampled body polygons.
     extent={name:value+margin+bound for name,value in footprint.items()}
+    # A return outside the swept bounding box cannot touch the padded body.
+    # Keep the same raw points within the box for every sample and escape check.
+    left,right=-extent['rear']+min(dx,0.),extent['front']+max(dx,0.)
+    bottom,top=-extent['right']+min(dy,0.),extent['left']+max(dy,0.)
+    points=[(x,y) for x,y in points if left<=x<=right and bottom<=y<=top]
     yaw=pose['yaw_rad'];c,s=math.cos(yaw),math.sin(yaw);path=[];padded_clear=True;initial_clear=None
     for i in range(steps+1):
         x,y=dx*i/steps,dy*i/steps
@@ -51,6 +61,7 @@ def translation_sweep_clear(snapshot,pose,view,footprint,margin,translation,zone
             padded_clear=False
         path.append((sample['x_m'],sample['y_m'],yaw))
     if not padded_clear:
+        if not allow_padding_escape:return False
         # An existing padding overlap must not imprison a physically clear
         # chassis. Permit only a fixed-yaw retreat that leaves every initial
         # contact, never a rotation, physical overlap or new contact.
@@ -120,6 +131,9 @@ class MappingNavigator:
         self.egress = None
         self.egress_retry_at = 0.
         self.rotation_sample = None
+        self.passage = None
+        self.passage_goal = None
+        self.last_failure = None
 
     def record_trail(self, session, pose, now):
         """Record actual travel within a single SLAM graph."""
@@ -127,6 +141,7 @@ class MappingNavigator:
             self.trail_session = session
             self.trail.clear()
             self.egress_retry_at = 0.
+            self.last_failure = None
         if self.egress is not None:
             return
         odom = getattr(self.adapter,'odom_pose_sample',None)
@@ -210,21 +225,32 @@ class MappingNavigator:
         motion = self.adapter.cfg['motion']
         c,s = math.cos(pose['yaw_rad']),math.sin(pose['yaw_rad'])
         velocity = None
-        for dest in targets:
+        for index,dest in enumerate(targets):
             dx,dy = dest[0]-point[0],dest[1]-point[1]
             distance = math.hypot(dx,dy)
-            if distance > .19 or distance <= .028:
+            if distance <= .028:
+                continue
+            if distance > ROOM_EXIT_LOOKAHEAD_M:
+                break
+            # Look through nearly straight breadcrumbs, then slow for the
+            # actual corner. A clear diagonal must not skip a turn and double back.
+            if any(abs(dx*(py-point[1])-dy*(px-point[0]))>.025*distance
+                   for px,py in targets[:index]):
                 break
             a,b = c*dx+s*dy,-s*dx+c*dy
-            length = min(.15,distance)
             if (a < 0. and not (motion.get('allow_reverse') and cfg.get('reverse_enabled'))
                     or abs(b) > .001 and not motion.get('allow_strafe')):
                 break
-            if not translation_sweep_clear(snapshot,pose,view,cfg['footprint'],cfg['stop_margin_m'],
-                                           (a*length/distance,b*length/distance),getattr(self.adapter,'zones',None)):
+            extent,margin,zones=cfg['footprint'],cfg['stop_margin_m'],getattr(self.adapter,'zones',None)
+            clear=translation_sweep_clear(snapshot,pose,view,extent,margin,(a,b),zones,
+                                          max_length=ROOM_EXIT_LOOKAHEAD_M,allow_padding_escape=False)
+            if not clear and (velocity is not None or not translation_sweep_clear(
+                    snapshot,pose,view,extent,margin,(a,b),zones,max_length=ROOM_EXIT_LOOKAHEAD_M)):
                 break
-            speed_cap=.10 if distance>=.15 and view.get('rotation_clear') else .08
-            speed = min(speed_cap,cfg['speed_mps'],max(.02,distance*.9))
+            # Padding-only contacts can be released at a creep, never at
+            # room-exit speed. An actual contact cannot authorize motion.
+            cruise=ROOM_EXIT_SPEED_MPS if clear else MAPPING_ESCAPE_SPEED_MPS
+            speed = min(cruise,cfg['speed_mps'],max(.02,distance*.9))
             if a < 0.:
                 speed = min(speed,cfg.get('max_reverse_mps',.10)*distance/-a,
                             motion.get('max_reverse_speed_mps',.10)*distance/-a)
@@ -257,6 +283,8 @@ class MappingNavigator:
     async def stop(self):
         manual_active=self.side is not None or self.observation is not None or self.egress is not None
         self.egress=None
+        self.passage = None
+        self.passage_goal = None
         self.rotation_sample=None
         self.side=None;self.side_pending=False
         self.side_progress=None
@@ -272,6 +300,9 @@ class MappingNavigator:
 
     def resume_after_sensor_hold(self, hold_started, now):
         """Count time without usable sensors separately from lack of progress."""
+        if self.egress is not None:
+            self.egress['progress_at'] += max(0., now-max(hold_started,self.egress['progress_at']))
+            self.egress['started'] += max(0., now-max(hold_started,self.egress['started']))
         if self.target is None:
             return
         self.progress_at += max(0., now - max(hold_started, self.progress_at))
@@ -283,6 +314,8 @@ class MappingNavigator:
 
     async def retarget_observed(self, plan, snapshot, pose, now):
         """Retire an en-route frontier only after two distinct map revisions agree."""
+        if self.passage is not None:
+            return False
         target = self.target
         goal = plan.get('goal') or {}
         anchor = target.get('frontier_anchor') if target else None
@@ -505,7 +538,7 @@ class MappingNavigator:
         remaining=distance-progress
         if remaining<=.008:return stop()
         cfg=self.exploration.cfg
-        speed_cap=min(.045,cfg['speed_mps'])
+        speed_cap=min(MAPPING_ESCAPE_SPEED_MPS,cfg['speed_mps'])
         if ux<0:
             speed_cap=min(speed_cap,cfg.get('max_reverse_mps',.1)/abs(ux),
                           self.adapter.cfg['motion'].get('max_reverse_speed_mps',.1)/abs(ux))
@@ -521,25 +554,86 @@ class MappingNavigator:
             return stop()
         speed=min(speed_cap,max(.02,remaining))
         return ux*speed,uy*speed,0.
+    async def failed_goal(self, goal, pose, now, reason, *, ttl=20., radius=.25, recover=True, passage=None):
+        """Confirm the stop before releasing a waypoint or changing clusters."""
+        passage = self.passage or passage
+        destination = self.passage_goal or goal
+        await self.stop()
+        anchor = destination.get('frontier_anchor') or (destination['x_m'], destination['y_m'])
+        point = (pose['x_m'], pose['y_m']) if pose else None
+        run = getattr(self.exploration, 'run', None)
+        last = self.last_failure
+        repeated = (point and last and last[3] and last[0] == run and now-last[1] < 30.
+                    and math.dist(last[2], anchor) < .4 and math.dist(last[3], point) < .2)
+        if passage or repeated:
+            self.exploration.defer_cluster(destination, now, passage=passage)
+            self.last_failure = None
+            self.adapter.node.get_logger().warning(
+                f'MAPPING_CLUSTER_DEFERRED run={run} reason={reason} anchor={anchor} '
+                f'pose={point} exit={passage.landing if passage else None} ttl_sec=30')
+            return (0., 0., 0.), 'FRONTIER_CLUSTER_DEFERRED'
+        self.last_failure = (run, now, anchor, point)
+        self.exploration.exclude_goal(goal, now, ttl=ttl, radius=radius)
+        self.side_pending = recover
+        return (0., 0., 0.), reason
+
+    def needs_exit_approach(self, plan, pose, now):
+        """A doorway may first enter the local search window en route."""
+        passage = plan.get('passage')
+        if (self.passage or not passage or not self.target or not plan.get('goal')
+                or now - self.progress_at < 1. or self.result is None or self.result.done()):
+            return False
+        if self.progress_pose and math.hypot(pose['x_m']-self.progress_pose['x_m'],
+                                             pose['y_m']-self.progress_pose['y_m']) >= .05:
+            return False
+        def anchor(goal):
+            return goal.get('frontier_anchor') or (goal['x_m'], goal['y_m'])
+        # Only interrupt a stalled trip to the same cluster, never a healthy
+        # crossing or a trip whose replacement happens to be behind a door.
+        return (math.dist(anchor(plan['goal']), anchor(self.target)) < passage.clearance
+                and passage.project((pose['x_m'],pose['y_m']))[0] < 0)
+
     async def tick(self,plan,pose,now):
         returning = plan.get('reason') == 'RETURNING_TO_START'
         from geometry_msgs.msg import PoseStamped
         from nav2_msgs.action import NavigateToPose
+        if self.passage is not None and self.passage.crossed(pose):
+            await self.stop()
+            self.last_failure = None
+            self.exploration.invalidate_plan()
+            self.adapter.node.get_logger().info(
+                f'MAPPING_EXIT_CLEARED run={self.exploration.run} pose={pose["x_m"],pose["y_m"]}')
+            return (0., 0., 0.), 'ROOM_EXIT_CLEARED'
+        if not returning and self.needs_exit_approach(plan, pose, now):
+            await self.stop()
+            self.exploration.invalidate_plan()
+            self.adapter.node.get_logger().info(
+                f'MAPPING_EXIT_REPLAN run={self.exploration.run} center={plan["passage"].center}')
+            return (0., 0., 0.), 'REPLANNING_EXIT_APPROACH'
         if self.result is not None and self.result.done():
             terminal=self.result.result();target=self.target
-            if not await self.adapter.stop():raise StepError('GOAL_STOP_UNCONFIRMED')
-            self.target=None;self.result=None
-            self.velocity_blocked_at=None
-            self.stationary_at = None
-            self.rotation_sample=None
+            if self.passage is not None:
+                reason = 'ROOM_EXIT_SHORT_OF_CLEARANCE' if terminal.status == 4 else 'ROOM_EXIT_NAV2_FAILED'
+                return await self.failed_goal(target, pose, now, reason)
+            if not returning and terminal.status != 4:
+                return await self.failed_goal(target, pose, now, 'REPLANNING_UNREACHABLE_FRONTIER',
+                                              recover=terminal.status == 6)
+            await self.stop()
             if returning:
                 return (0.,0.,0.), 'RETURN_FINISHED' if terminal.status==4 else 'RETURN_ROUTE_UNAVAILABLE'
-            self.exploration.exclude_goal(target,now,ttl=5. if terminal.status==4 else 20.,
-                                          radius=.12 if terminal.status==4 else .25)
-            self.side_pending=terminal.status==6
-            return (0.,0.,0.),'OBSERVING_FRONTIER' if terminal.status==4 else 'REPLANNING_UNREACHABLE_FRONTIER'
+            self.last_failure = None
+            self.exploration.exclude_goal(target,now,ttl=5.,radius=.12)
+            return (0.,0.,0.),'OBSERVING_FRONTIER'
         if self.target is None:
             goal=plan['goal']
+            if returning:
+                self.last_failure = None
+            passage = None if returning else plan.get('passage')
+            if passage:
+                if passage.project((pose['x_m'], pose['y_m']))[0] >= 0:
+                    self.exploration.invalidate_plan()
+                    return (0., 0., 0.), 'REPLANNING_EXIT_APPROACH'
+                goal = passage.waypoint()
             if math.hypot(goal['x_m']-pose['x_m'],goal['y_m']-pose['y_m'])<.06:
                 self.exploration.exclude_goal(goal,now,ttl=5.,radius=.08);return (0.,0.,0.),'OBSERVING_FRONTIER'
             if not self.adapter.nav.server_is_ready():raise StepError('NAV2_MAPPING_NOT_READY')
@@ -554,10 +648,20 @@ class MappingNavigator:
             try:handle=await self.adapter.future(sent,timeout=2)
             except BaseException:self.adapter._defer_motion_cancel(sent);raise
             if not handle.accepted:
-                self.exploration.exclude_goal(goal,now,ttl=20.,radius=.25)
-                self.side_pending=True
-                return (0.,0.,0.),'REPLANNING_REJECTED_FRONTIER'
+                if returning:
+                    return (0., 0., 0.), 'RETURN_ROUTE_UNAVAILABLE'
+                return await self.failed_goal(plan['goal'], pose, now, 'REPLANNING_REJECTED_FRONTIER',
+                                              passage=passage)
             self.adapter.goal=handle;self.target=dict(goal);self.result=handle.get_result_async();self.started=now
+            # An unavailable server, send timeout or rejection must never
+            # leave the next run holding a waypoint with no action handle.
+            if passage:
+                self.passage = passage
+                self.passage_goal = dict(plan['goal'])
+                self.adapter.node.get_logger().info(
+                    f'MAPPING_EXIT_LOCKED run={self.exploration.run} center={passage.center} '
+                    f'landing={passage.landing} clearance_m={passage.clearance:.3f} '
+                    f'destination={self.passage_goal}')
             self.recovery_reason=None
             self.velocity_blocked_at=None
             self.path=tuple(plan.get('path',()))
@@ -573,22 +677,18 @@ class MappingNavigator:
         cfg=getattr(self.exploration,'cfg',{})
         if (self.velocity_blocked_at is not None
                 and now-self.velocity_blocked_at>=frontier_replan_delay(cfg)):
-            target=dict(self.target);await self.stop();self.exploration.exclude_goal(target,now,ttl=10.,radius=.15)
-            self.side_pending=True
-            return (0.,0.,0.),'REPLANNING_BLOCKED_FRONTIER'
+            return await self.failed_goal(self.target, pose, now, 'REPLANNING_BLOCKED_FRONTIER',
+                                          ttl=10., radius=.15)
         if (now-self.progress_at>cfg.get('frontier_stall_sec',8.)
                 or now-self.started>cfg.get('frontier_goal_timeout_sec',60.)):
-            target=dict(self.target);await self.stop();self.exploration.exclude_goal(target,now,ttl=20.,radius=.25)
-            self.side_pending=True
-            return (0.,0.,0.),'REPLANNING_STALLED_FRONTIER'
+            return await self.failed_goal(self.target, pose, now, 'REPLANNING_STALLED_FRONTIER')
         velocity,fresh=self.adapter.navigation_velocity()
         if not fresh:
             self.rotation_sample=None
             self.stationary_at = None
             if self.velocity_missing_at is None:self.velocity_missing_at=now
             if now-self.velocity_missing_at>3. and now-self.started>5.:
-                target=dict(self.target);await self.stop();self.exploration.exclude_goal(target,now,ttl=20.,radius=.25)
-                return (0.,0.,0.),'REPLANNING_STALE_NAV2'
+                return await self.failed_goal(self.target, pose, now, 'REPLANNING_STALE_NAV2', recover=False)
             return (0.,0.,0.),'WAITING_FOR_NAV2_VELOCITY'
         self.velocity_missing_at=None
         odom = getattr(self.adapter, 'odom_twist_sample', None)
@@ -600,16 +700,10 @@ class MappingNavigator:
             if self.stationary_at is None:
                 self.stationary_at = now
             elif now - self.stationary_at >= replan_after:
-                target = dict(self.target)
-                await self.stop()
-                self.exploration.exclude_goal(target, now, ttl=10., radius=.15)
-                return (0.,0.,0.),'REPLANNING_STATIONARY_FRONTIER'
+                return await self.failed_goal(self.target, pose, now, 'REPLANNING_STATIONARY_FRONTIER',
+                                              ttl=10., radius=.15, recover=False)
         else:
             self.stationary_at = None
-        if not returning and len(self.trail)>=4 and self.rotation_oscillating(velocity,pose,now,replan_after):
-            target=dict(self.target)
-            await self.stop()
-            self.exploration.exclude_goal(target,now,ttl=20.,radius=.25)
-            self.side_pending=True
-            return (0.,0.,0.),'REPLANNING_ROTATION_OSCILLATION'
-        return velocity,'FOLLOW_FRONTIER_NAV2'
+        if not returning and (self.passage or len(self.trail)>=4) and self.rotation_oscillating(velocity,pose,now,replan_after):
+            return await self.failed_goal(self.target, pose, now, 'REPLANNING_ROTATION_OSCILLATION')
+        return velocity, 'MAPPING_EXIT_TO_HALL' if self.passage else 'FOLLOW_FRONTIER_NAV2'

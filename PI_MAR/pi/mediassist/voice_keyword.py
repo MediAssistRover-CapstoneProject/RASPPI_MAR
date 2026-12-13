@@ -1,6 +1,7 @@
 """Offline wake detectors. Each listening turn owns its decoder and audio history."""
 import json
 import logging
+from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 
@@ -9,6 +10,27 @@ from .contracts import StepError
 
 WAKE_WORDS = ("mờ a", "em a")
 MODEL_DIR = Path.home() / "mar-models" / "vosk-model-small-vn-0.4"
+
+
+class VoiceTrigger(Enum):
+    CHAT = 'CHAT'
+    SOS = 'SOS'
+    SOS_QUESTION = 'SOS_QUESTION'
+    SOS_DECLINED = 'SOS_DECLINED'
+
+
+_PRONOUNS = ('tôi', 'em', 'cháu', 'con')
+_DIRECT_SOS = ('cứu với', 'gọi cấp cứu', 'gọi cấp cứu với',
+               *(f'cứu {pronoun}{suffix}' for pronoun in _PRONOUNS for suffix in ('', ' với')),
+               *(f'gọi cấp cứu giúp {pronoun}' for pronoun in _PRONOUNS))
+_SOS_QUESTIONS = tuple(f'{pronoun} đau {word}' for pronoun in _PRONOUNS for word in ('quá', 'lắm')) + (
+    'giúp tôi với', 'giúp em với', 'giúp cháu với', 'giúp con với')
+_SOS_YES = ('có', 'có ạ', 'vâng', 'dạ có', 'dạ vâng', 'vâng ạ', 'đúng rồi',
+            'đồng ý', 'xác nhận', 'gọi giúp tôi')
+_SOS_NO = ('không', 'không ạ', 'không cần', 'không gọi', 'hủy', 'thôi')
+_SOS_DISTRACTORS = ('phòng cấp cứu ở đâu', 'khoa cấp cứu ở đâu', 'làm sao để gọi cấp cứu',
+                    'đừng gọi cấp cứu', 'không cần cấp cứu', 'không cần cứu tôi',
+                    'tôi không đau', 'em không đau', 'cứu hộ', 'đang gọi cấp cứu')
 
 
 @lru_cache(maxsize=1)
@@ -22,15 +44,33 @@ class VietnameseWake:
     # Four 30 ms ALSA frames. The decoder retains context between blocks.
     block_bytes = 3840
 
-    def __init__(self, path):
+    def __init__(self, path, *, sos=False, confirmation=False):
         from vosk import KaldiRecognizer
         model = _vosk_model(path)
         for word in ("mờ", "em", "a", "[unk]"):
             if model.vosk_model_find_word(word) < 0:
                 raise ValueError("Vietnamese grammar is unavailable")
-        alternatives = [s for s in ("em ơi", "em à", "mời anh", "ở đây")
-                        if all(model.vosk_model_find_word(w) >= 0 for w in s.split())]
-        grammar = json.dumps([*WAKE_WORDS, *alternatives, "[unk]"], ensure_ascii=False)
+        triggers = {} if confirmation else dict.fromkeys(WAKE_WORDS, VoiceTrigger.CHAT)
+        alternatives = ['em ơi', 'em à', 'mời anh', 'ở đây']
+        sos_phrases = {}
+        if sos or confirmation:
+            sos_phrases.update(dict.fromkeys(_DIRECT_SOS, VoiceTrigger.SOS))
+            if confirmation:
+                sos_phrases.update(dict.fromkeys(_SOS_YES, VoiceTrigger.SOS))
+                sos_phrases.update(dict.fromkeys(_SOS_NO, VoiceTrigger.SOS_DECLINED))
+            else:
+                sos_phrases.update(dict.fromkeys(_SOS_QUESTIONS, VoiceTrigger.SOS_QUESTION))
+            alternatives.extend(_SOS_DISTRACTORS)
+        supported = {phrase: kind for phrase, kind in sos_phrases.items()
+                     if all(model.vosk_model_find_word(word) >= 0 for word in phrase.split())}
+        if len(supported) < len(sos_phrases):
+            logging.warning('VOICE_SOS_VOSK_VOCABULARY available=%d total=%d confirmation=%s',
+                            len(supported), len(sos_phrases), confirmation)
+        triggers.update(supported)
+        alternatives = [phrase for phrase in alternatives
+                        if all(model.vosk_model_find_word(word) >= 0 for word in phrase.split())]
+        self.triggers = triggers
+        grammar = json.dumps([*triggers, *alternatives, '[unk]'], ensure_ascii=False)
         self.rec = KaldiRecognizer(model, 16000, grammar)
         self.rec.SetWords(True)
         self.streak = 0
@@ -41,17 +81,20 @@ class VietnameseWake:
         self.streak = 0
         self.last = ""
 
-    def detect(self, block):
+    def detect(self, block, *, end_of_speech=False):
         if self.rec.AcceptWaveform(block):
             result = json.loads(self.rec.Result())
+        elif end_of_speech:
+            result = json.loads(self.rec.FinalResult())
+            self.rec.Reset()
         else:
             phrase = json.loads(self.rec.PartialResult()).get("partial", "")
             self.streak = self.streak + 1 if phrase and phrase == self.last else 1
             self.last = phrase
             # "Em a" and the common address "em à" share a short prefix.
             # Give the vowel time to resolve before finalizing that hypothesis.
-            if phrase not in WAKE_WORDS or self.streak < (4 if phrase == "em a" else 2):
-                return False
+            if self.triggers.get(phrase) is not VoiceTrigger.CHAT or self.streak < (4 if phrase == 'em a' else 2):
+                return None
             # Finalize a stable two-word hypothesis without waiting for the
             # normal utterance endpoint. Only the scored final may wake.
             result = json.loads(self.rec.FinalResult())
@@ -60,8 +103,19 @@ class VietnameseWake:
         self.last = ""
         phrase = result.get("text", "")
         words = result.get("result", [])
-        return (phrase in WAKE_WORDS and [w.get("word") for w in words] == phrase.split()
-                and words[0].get("conf", 0) >= .80 and words[1].get("conf", 0) >= .60)
+        trigger = self.triggers.get(phrase)
+        if trigger is None or [word.get('word') for word in words] != phrase.split():
+            return None
+        if trigger is VoiceTrigger.CHAT:
+            return trigger if words[0].get('conf', 0) >= .80 and words[1].get('conf', 0) >= .60 else None
+        # A partial SOS hypothesis can still be part of a question or a negation.
+        if phrase in _DIRECT_SOS:
+            # Require a confident emergency keyword even when a soft pronoun
+            # or the final particle is less distinct.
+            return trigger if all(word.get('conf', 0) >= (.85 if word['word'] in ('cứu','cấp') else .72)
+                                  for word in words) else None
+        threshold = .85 if len(words) == 1 else .80
+        return trigger if all(word.get('conf', 0) >= threshold for word in words) else None
 
 
 class NeuralWake:
@@ -86,7 +140,7 @@ class NeuralWake:
         return self.hits >= 2
 
 
-def load_detector(settings):
+def load_detector(settings, *, sos=False, confirmation=False):
     engine = settings.get("local_engine", "auto")
     if engine not in ("auto", "vosk", "openwakeword", "server"):
         raise StepError("VOICE_WAKE_CONFIG_INVALID", "local_engine")
@@ -108,7 +162,7 @@ def load_detector(settings):
             return NeuralWake(path, threshold)
         if not path.is_dir():
             raise FileNotFoundError("Vietnamese Vosk model required")
-        return VietnameseWake(path)
+        return VietnameseWake(path, sos=sos, confirmation=confirmation)
     except Exception as exc:
         logging.warning("VOICE_WAKE_LOCAL_UNAVAILABLE engine=%s cause=%s fallback=server",
                         engine, type(exc).__name__)

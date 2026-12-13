@@ -235,6 +235,17 @@ class VoiceClient:
             raise StepError('VOICE_AVAILABILITY_INVALID')
         return value
 
+    def emergency_sos(self, envelope):
+        raw = json.dumps(envelope, ensure_ascii=False).encode()
+        _, _, body = self.request('/api/v1/pi/incidents/sos', raw, 'application/json', timeout=4)
+        try:
+            incident = self.value(body)['incident']
+            if incident['robotId'] != envelope['robotId'] or incident['incidentType'] != 'SOS':
+                raise ValueError('Invalid SOS response identity')
+            return str(uuid.UUID(incident['incidentId']))
+        except (KeyError, TypeError, ValueError):
+            raise StepError('VOICE_SOS_RECEIPT_INVALID', retryable=True) from None
+
     def interaction_heartbeat(self,interaction_id):
         path='/api/v1/pi/voice/interactions/'+str(uuid.UUID(interaction_id))+'/heartbeat'
         _,_,raw=self.request(path,b'{}','application/json',timeout=3)

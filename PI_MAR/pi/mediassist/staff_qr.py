@@ -12,19 +12,21 @@ from .contracts import StepError, parse_timestamp
 from .navigation_session import SessionClient
 
 STAFF_QR = re.compile(rb'MARSTAFF1\.[A-Za-z0-9_-]{64}')
-CAPABILITIES = ('staff-qr-scan-v1', 'secure-unlock-v1')
+CAPABILITIES = ('staff-qr-scan-v1', 'secure-unlock-v1', 'delivery-sos-handover-v1')
 QR_HINTS = {
     'vi': {
         'CENTER': 'Vui lòng đưa mã QR vào giữa khung hình camera.',
         'CLOSER': 'Vui lòng đưa điện thoại gần camera hơn một chút.',
         'STEADY': 'Vui lòng giữ điện thoại thẳng và yên để tôi quét mã.',
         'ONE_CODE': 'Vui lòng đưa một mã QR vào khung hình.',
+        'NOT_ACCEPTED': 'Mã QR không khớp. Vui lòng mở đúng mã của lần giao nhận này.',
     },
     'en': {
         'CENTER': 'Please center the QR code in front of the camera.',
         'CLOSER': 'Please bring the phone a little closer to the camera.',
         'STEADY': 'Please hold the phone upright and steady so I can scan the code.',
         'ONE_CODE': 'Please show one QR code at a time.',
+        'NOT_ACCEPTED': 'This QR code does not match. Please open the code for this handover.',
     },
 }
 
@@ -92,7 +94,7 @@ def inspect_staff_qr(sample, detector=None, guidance=None):
         rect = matched[0].rect
         details['bbox'] = [int(rect.left),int(rect.top),int(rect.width),int(rect.height)]
     elif detector is not None:
-        details['hint'] = 'ONE_CODE' if len(matches) > 1 else framing_hint(gray, detector, guidance)
+        details['hint'] = 'ONE_CODE' if len(matches) > 1 else 'NOT_ACCEPTED' if results else framing_hint(gray, detector, guidance)
     # Reject ambiguous frames. The camera never decides whether a proof is valid.
     return (matches.pop().decode('ascii') if len(matches) == 1 else None), details
 
@@ -102,6 +104,8 @@ def decode_staff_qr(sample):
 
 
 class StaffQrScanner:
+    hint_log = 'STAFF_QR_HINT'
+
     def __init__(self, worker):
         import cv2
         from pyzbar import pyzbar
@@ -197,12 +201,17 @@ class StaffQrScanner:
             return
         data = dict(text=self.guidance['messages'][hint], language_code=self.guidance['language_code'],
                     volume=self.guidance['volume'])
+        self.worker.set_handover_prompt(True)
         try:
             await self.worker.adapter.speech.speak(
-                dict(action='SPEAK', prompt_key='STAFF_QR_' + hint, data=data), playback_guard=available)
-            logging.info('STAFF_QR_HINT kind=%s', hint)
+                dict(action='SPEAK', prompt_key=self.hint_log.removesuffix('_HINT') + '_' + hint, data=data),
+                playback_guard=available)
+            logging.info('%s kind=%s', self.hint_log, hint)
         except Exception as error:
-            logging.debug('STAFF_QR_HINT_UNAVAILABLE code=%s', getattr(error, 'code', type(error).__name__))
+            logging.info('%s_UNAVAILABLE kind=%s code=%s', self.hint_log, hint,
+                         getattr(error, 'code', type(error).__name__))
+        finally:
+            self.worker.set_handover_prompt(False)
 
     async def run(self, session):
         from .media_runtime import audio_reserved
@@ -252,10 +261,10 @@ class StaffQrScanner:
                 self.report('QR_DETECTED' if proof else 'QR_AMBIGUOUS' if metrics['count']>1 else 'QR_NOT_VISIBLE',
                             window,frame_age_ms=frame_age_ms,**metrics)
                 if proof and self.window(session) == window:
-                    await self.stop_hint()
                     now = time.monotonic()
                     digest = hashlib.sha256(proof.encode('ascii')).digest()
-                    if digest != last_digest or now - last_submit >= 2.:
+                    if digest != last_digest or self.hint_task is None and now - last_submit >= 2.:
+                        await self.stop_hint()
                         next_submit = now + .75
                         last_digest, last_submit = digest, now
                         submitted = time.monotonic()
@@ -267,6 +276,10 @@ class StaffQrScanner:
                         except (StepError, OSError) as exc:
                             logging.info('STAFF_QR_NOT_ACCEPTED code=%s verify_ms=%d',
                                 getattr(exc, 'code', type(exc).__name__),round((time.monotonic()-submitted)*1000))
+                            if (getattr(exc, 'code', None) == 'STAFF_QR_NOT_ACCEPTED' and self.guidance['enabled']
+                                    and now >= next_hint and self.window(session) == window):
+                                next_hint = now + self.guidance['repeat_sec']
+                                self.hint_task = asyncio.create_task(self.play_hint(session, window, 'NOT_ACCEPTED'))
                         else:
                             verified = window
                             logging.info('STAFF_QR_VERIFIED job=%s step=%s decode_ms=%.2f verify_ms=%d window_elapsed_ms=%d',

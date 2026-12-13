@@ -104,7 +104,7 @@ def main():
         state = {"cmd": (0.0, 0.0, 0.0), "command_at": 0.0, "lease_at": 0.0, "scan_at": 0.0,
                  "left": (None, 0.0), "right": (None, 0.0), "odom_at": 0.0, "max_speed": cfg["max_speed_mps"],
                  "rear_reason":"REAR_LIDAR_NOT_READY","rear_at":0.,'braking_view':None,'braking_at':0.,
-                 "imu_ready":False,"imu_at":0.,"media_hold":False}
+                 "imu_ready":False,"imu_at":0.,"media_hold":False,"mapping_escape_velocity":None}
         from .rear_scan import chassis_guard,rear_clearance
         from tf2_ros import Buffer,TransformListener
         from rclpy.time import Time
@@ -121,11 +121,13 @@ def main():
             state["cmd"] = (msg.linear.x, msg.linear.y, msg.angular.z)
             state["command_at"] = time.monotonic()
         def lease(msg):
+            state["mapping_escape_velocity"]=None
             try:
                 data = json.loads(msg.data)
                 cap = float(data["max_speed_mps"])
                 if data["enabled"] is True and 0 < cap <= cfg["max_speed_mps"]:
                     state["lease_at"], state["max_speed"] = time.monotonic(), cap
+                    state["mapping_escape_velocity"]=data.get("mapping_escape_velocity")
                 else: state["lease_at"] = 0.0
             except (ValueError, KeyError, TypeError): state["lease_at"] = 0.0
         def sample(side, msg):
@@ -186,8 +188,9 @@ def main():
             cmd,chassis_reason=chassis_guard(cmd,cfg['motion'],state['rear_reason'],time.monotonic()-state['rear_at'])
             if chassis_reason:reason=chassis_reason
             if cfg['motion'].get('lidar_braking') and any(cmd):
-                from .motion_braking import limit_velocity
-                cmd,braking_reason=limit_velocity(cmd,state['braking_view'],time.monotonic()-state['braking_at'],cfg['motion']['lidar_braking'])
+                from .motion_braking import limit_velocity,mapping_escape_matches
+                cmd,braking_reason=limit_velocity(cmd,state['braking_view'],time.monotonic()-state['braking_at'],
+                    cfg['motion']['lidar_braking'],mapping_escape=mapping_escape_matches(cmd,state['mapping_escape_velocity']))
                 if braking_reason:reason=braking_reason
             if state['media_hold']:cmd,reason=(0.,0.,0.),'SOS_MEDIA_HOLD'
             msg = Twist()

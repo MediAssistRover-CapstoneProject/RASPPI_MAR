@@ -12,11 +12,12 @@ from .contracts import StepError
 
 def configuration(worker):
     value=worker.setdefault('voice_chat',{})
-    for key,default in dict(enabled=False,config_file='/home/ubuntu/mar-secrets/voice-ai.json',
+    for key,default in dict(enabled=False,sos_enabled=True,config_file='/home/ubuntu/mar-secrets/voice-ai.json',
                             idle_settle_sec=2.,start_timeout_sec=12,confirmation_timeout_sec=20,max_turns=10,
                             patrol_pause_timeout_sec=20.).items():
         value.setdefault(key,default)
-    if type(value['enabled']) is not bool:raise StepError('INVALID_VOICE_CHAT_CONFIG')
+    if type(value['enabled']) is not bool or type(value['sos_enabled']) is not bool:
+        raise StepError('INVALID_VOICE_CHAT_CONFIG')
     if not isinstance(value['config_file'],str) or not (Path(value['config_file']).is_absolute()
                                                         or PurePosixPath(value['config_file']).is_absolute()):
         raise StepError('INVALID_VOICE_CHAT_CONFIG','absolute config_file required')
@@ -50,11 +51,12 @@ class StatePublisher:
         self.pid=os.getpid();self.ticks=Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()[19]
         self.failed=False
 
-    def publish(self,status,connected,patrol_move_job_id=None):
+    def publish(self,status,connected,patrol_move_job_id=None,handover_prompt_active=False):
         try:
             session=self.worker['navigation_session']
             value=dict(pid=self.pid,startTicks=self.ticks,status=status,connected=bool(connected),
                        sessionId=session['session_id'],mapId=session['map_id'],patrolMoveJobId=patrol_move_job_id,
+                       handoverPromptActive=handover_prompt_active,
                        expiresMonotonic=time.monotonic()+max(7.,2*self.worker['heartbeat_sec']+1))
             fd,name=tempfile.mkstemp(prefix='.state-',dir=self.path.parent)
             try:
@@ -99,6 +101,7 @@ class VoiceRuntime:
         from .media_runtime import audio_reserved
         if audio_reserved():return False
         value=self.reader.read()
+        if value.get('handoverPromptActive'):return False
         patrol_wake=(wake and time.monotonic()-self.admission_at<3.
                      and self.wake_admission.get('wakeAllowed') is True
                      and bool(self.wake_admission.get('patrolJobId')))
@@ -224,16 +227,64 @@ class VoiceRuntime:
         except Exception as error:
             logging.info('VOICE_PREWARM_DEFERRED code=%s',getattr(error,'code',type(error).__name__))
 
+    async def handle_sos(self, trigger, sos, ai):
+        from .media_runtime import audio_reserved
+        from .speech import SpeechPlayer
+        from .voice_chat import say
+        from .voice_keyword import VoiceTrigger
+        from .voice_sos import announce_sos_wait
+        from .voice_wake import wait_phrase
+
+        player = SpeechPlayer(self.worker['speech'])
+        if trigger is VoiceTrigger.SOS_QUESTION:
+            self.report('SOS_CONFIRMATION')
+
+            async def confirm():
+                prompt = 'Bạn có cần tôi gọi nhân viên y tế ngay không? Nói đồng ý hoặc không cần.'
+                await say(player, prompt, False, ai)
+                await asyncio.sleep(.1)
+                return await asyncio.wait_for(wait_phrase(player, ai, ai.config['wake'], confirmation=True), 6)
+
+            try:
+                listening, answer = await self.guarded(confirm(), wake=True)
+            except asyncio.TimeoutError:
+                logging.info('VOICE_SOS_NOT_SENT reason=CONFIRMATION_TIMEOUT')
+                return
+            if not listening or answer is not VoiceTrigger.SOS:
+                logging.info('VOICE_SOS_NOT_SENT reason=NOT_CONFIRMED')
+                return
+
+        self.report('SOS_SUBMITTING')
+        try:
+            incident_id = await sos.submit()
+        except OSError as error:
+            logging.warning('VOICE_SOS_LOCAL_FAILURE code=%s', type(error).__name__)
+            incident_id = None
+        if incident_id:
+            await announce_sos_wait(self.worker['speech'], incident_id)
+        elif not audio_reserved():
+            reply = 'Tôi chưa xác nhận được đã gửi SOS. Hãy gọi nhân viên y tế gần nhất.'
+            try:
+                await say(player, reply, False, ai)
+            except (StepError, OSError) as error:
+                logging.info('VOICE_SOS_FEEDBACK_UNAVAILABLE code=%s', getattr(error, 'code', type(error).__name__))
+
     async def run_available(self,config):
         from .voice_chat import wait_for_wake,conversation,AiClient,History
         from .voice_actions import VoiceActions
         from .voice_client import VoiceClient
+        from .voice_keyword import VoiceTrigger
+        from .voice_sos import VoiceSos
         idle_since=None
+        sos=None;retry_sos=None
         try:
             while True:
                 try:
                     self.handoff=False
                     if self.be_client is None:self.be_client=VoiceClient(self.worker)
+                    if sos is None and self.options['sos_enabled']:
+                        sos=VoiceSos(self.be_client,config.with_name('voice-sos-pending.json'))
+                        retry_sos=asyncio.create_task(sos.retry_pending())
                     state=self.reader.read()
                     if state.get('connected') and state.get('status')=='BUSY' and not state.get('patrolMoveJobId'):
                         await self.refresh_availability()
@@ -254,7 +305,7 @@ class VoiceRuntime:
                     if self.prewarm_task is None:
                         self.prewarm_task=asyncio.create_task(self.prepare_audio(ai,self.be_client))
                     self.report('WAIT_WAKE')
-                    woke,_=await self.guarded(wait_for_wake(self.worker,ai),wake=True)
+                    woke,trigger=await self.guarded(wait_for_wake(self.worker,ai,sos=sos is not None),wake=True)
                     idle_since=None
                     if not woke:continue
                     # The live catalog supplies the current profile. An older
@@ -263,6 +314,9 @@ class VoiceRuntime:
                         ai.cancel_pending()
                         self.prewarm_task.cancel()
                         await asyncio.gather(self.prewarm_task,return_exceptions=True)
+                    if sos is not None and trigger in (VoiceTrigger.SOS, VoiceTrigger.SOS_QUESTION):
+                        await self.handle_sos(trigger, sos, ai)
+                        continue
                     self.report('CHECK_WAKE')
                     state=self.reader.read()
                     if state.get('status')=='BUSY' and state.get('patrolMoveJobId'):
@@ -325,6 +379,9 @@ class VoiceRuntime:
                     logging.warning('VOICE_RETRY code=%s',getattr(error,'code',type(error).__name__))
                     idle_since=None;self.report('RETRY');await asyncio.sleep(10)
         finally:
+            if retry_sos is not None:
+                retry_sos.cancel()
+                await asyncio.gather(retry_sos,return_exceptions=True)
             self.report('STOPPED')
 
 

@@ -63,6 +63,8 @@ class SessionClient:
                 code='NAVIGATION_SESSION_HTTP_'+str(error.code)
                 try:message=json.loads(error.read(4096)).get('message','')
                 except (ValueError,TypeError):message=''
+                if error.code == 422 and message == 'STAFF_QR_NOT_ACCEPTED' and path.endswith('/staff-phone-qr/verify'):
+                    code = message
                 transient=message in ('Navigation plan session or localization changed',
                                       'Navigation plan does not belong to the active MOVE step')
                 raise StepError(code,retryable=error.code==422 and transient) from None

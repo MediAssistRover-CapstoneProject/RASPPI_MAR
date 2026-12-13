@@ -2,6 +2,7 @@
 import asyncio
 from collections import deque
 import hashlib
+import heapq
 import math
 
 
@@ -73,6 +74,42 @@ def visible(grid,start,end):
     return False
 
 
+def _refinement_viewpoint(edges, cells, width, height, candidates, cost, baseline, visit_cells):
+    """Prefer a useful second look on a visit the robot already needs to make."""
+    # Sample rays through observed free space. A sightline is not a motion path.
+    sight = dict(width=width, height=height, origin=(0., 0., 0.), cell=1.,
+                 safe=bytes(value == 0 for value in cells))
+
+    def center(i):
+        return i % width + .5, i // width + .5
+
+    # Limit both the change in travel cost and the amount of ray tracing per plan.
+    eligible = [i for i in candidates if cost[i] <= cost[baseline] + visit_cells]
+    best = None
+    for edge in heapq.nlargest(8, edges, key=len):
+        samples = edge[::math.ceil(len(edge) / 16)]
+        contacts = {i: [j for j in neighbors(i, width, height) if cells[j] == 1] for i in samples}
+        # A single missing pixel can give several frontier cells around it.
+        if len({j for adjacent in contacts.values() for j in adjacent}) < 3:
+            continue
+        anchor = center(min(edge, key=lambda i: cost[i]))
+        views = []
+        for i in eligible:
+            separation = math.dist(center(i), anchor)
+            if separation <= 2 * visit_cells:
+                views.append((abs(separation - visit_cells), cost[i], i))
+        for offset, travel, i in heapq.nsmallest(8, views):
+            gain = set()
+            for front, adjacent in contacts.items():
+                if visible(sight, center(i), center(front)):
+                    gain.update(adjacent)
+            if len(gain) >= 3:
+                rank = (-len(gain), travel, offset, i)
+                if best is None or rank < best:
+                    best = rank
+    return best[-1] if best else None
+
+
 def plan(snapshot,pose,cfg):
     """Unknown is not free. Inflate the full swept-body bound, including map edges."""
     width,height,res=snapshot['width'],snapshot['height'],snapshot['resolution']
@@ -110,14 +147,17 @@ def plan(snapshot,pose,cfg):
         for j in adjacent:
             if cells[j]==0 and j not in reached:reached.add(j);q.append(j)
     result['reachable_free_area_m2']=round(len(reached)*cell*cell,3)
-    clusters=[];remaining=set(frontiers)
+    clusters=[];small_edges=[];remaining=set(frontiers)
     while remaining:
         i=min(remaining);remaining.remove(i);group=[i];q=deque([i])
         while q:
             for j in neighbors(q.popleft(),w,h,True):
                 if j in remaining:remaining.remove(j);group.append(j);q.append(j)
         if len(group)*cell>=cfg['frontier_min_length_m']:clusters.append(group)
-        else:result['ignored_frontier_cells']+=len(group)
+        else:
+            result['ignored_frontier_cells'] += len(group)
+            if len(group) >= 3 and len(group) * cell >= .5 * cfg['frontier_min_length_m']:
+                small_edges.append(group)
     result.update(frontier_count=len(clusters),frontier_cells=sum(map(len,clusters)))
     footprint=cfg['footprint']
     body_radius=max(math.hypot(footprint[a],footprint[b]) for a in ('front','rear') for b in ('left','right'))
@@ -144,7 +184,15 @@ def plan(snapshot,pose,cfg):
     result.update(planning_backend='nav2' if nav2 else 'reactive',seed_body_clear=actual['clear'],seed_block_kind=actual['kind'])
     if not actual['clear'] or not nav2 and not safe[seed]:
         result['reason']='ROBOT_FOOTPRINT_NOT_CLEAR_IN_MAP';return result
+    deferred = cfg.get('_deferred_clusters', ())
+    defer_radius = max(.35, 2 * body_radius)
+    deferred_anchors = [(*anchor, defer_radius) for anchor, _ in deferred]
+    excluded = [*cfg.get('_excluded_goals', ()), *deferred_anchors]
+    excluded.extend((*point, defer_radius) for anchor, point in deferred if point != anchor)
     if not clusters and not cfg.get('visit_known_space',False):
+        if deferred:
+            result['reason'] = 'FRONTIER_CLUSTER_DEFERRED'
+            return result
         result.update(state='NO_FRONTIERS',reason='NO_SIGNIFICANT_REACHABLE_FRONTIER')
         return result
     def world(i):
@@ -152,6 +200,23 @@ def plan(snapshot,pose,cfg):
         y=(min(height,(i//w+1)*stride)+i//w*stride)*res*.5
         return (origin[0]+c*x-s*y,origin[1]+s*x+c*y)
 
+    # Temporarily cut only the blocked opening in the routing graph. A
+    # different viewpoint behind the same door must not restart that loop.
+    closed = set()
+    for passage in cfg.get('_blocked_passages', ()):
+        nx, ny = passage.normal
+        count = math.ceil(passage.width / cell) + 2
+        for offset in range(-count, count+1):
+            x = passage.center[0] - ny*offset*cell/2 - origin[0]
+            y = passage.center[1] + nx*offset*cell/2 - origin[1]
+            u, v = math.floor((c*x+s*y)/cell), math.floor((-s*x+c*y)/cell)
+            if 0 <= u < w and 0 <= v < h:
+                closed.add(v*w+u)
+    if seed in closed:
+        # The robot stopped in the doorway. Flooding from this cell would
+        # connect both sides of the temporary cut.
+        result['reason'] = 'FRONTIER_CLUSTER_DEFERRED'
+        return result
     parents={seed:None};cost={seed:0};q=deque([seed])
     while q:
         i=q.popleft()
@@ -159,7 +224,7 @@ def plan(snapshot,pose,cfg):
             # Nav2 validates the whole route with the actual oriented footprint.
             # This raw-connectivity path only ranks candidate observation goals;
             # it must never be forwarded as a direct velocity authorization.
-            if (cells[j]==0 if nav2 else safe[j]) and j not in parents:
+            if (cells[j]==0 if nav2 else safe[j]) and j not in parents and j not in closed:
                 parents[j]=i;cost[j]=cost[i]+1;q.append(j)
     def approach_heading(i):
         previous=parents[i]
@@ -193,13 +258,28 @@ def plan(snapshot,pose,cfg):
         return None
     best=None;frontier_anchor=None
     # Prefer large frontiers, but never declare completion when some are blocked.
-    for group in sorted(clusters,key=lambda g:(-len(g),min(g)))[:32]:
-        q=deque(sorted(group));source={i:i for i in group};depth=0
+    def cluster_anchor(group):
+        # A representative of the entire edge stays stable when the nearest
+        # approach cell slides along it between scans.
+        mean_x=sum(i%w for i in group)/len(group)
+        mean_y=sum(i//w for i in group)/len(group)
+        return world(min(group,key=lambda i:((i%w-mean_x)**2+(i//w-mean_y)**2,i)))
+
+    attempted_groups = 0
+    for group in sorted(clusters,key=lambda g:(-len(g),min(g))):
+        if closed and not any(i in parents for i in group):
+            continue
+        anchor = cluster_anchor(group)
+        if excluded_goal(*anchor, deferred_anchors):
+            continue
+        if attempted_groups >= 32:
+            break
+        attempted_groups += 1
+        q=deque(sorted(i for i in group if not closed or i in parents));source={i:i for i in q};depth=0
         goal=None;heading=None
         # Frontier search uses four-neighbour (Manhattan) steps while inflation
         # uses Euclidean distance, so a diagonal stand-off needs up to sqrt(2) more steps.
         max_depth=math.ceil(padding*math.sqrt(2))+3+(math.ceil(.25/cell) if nav2 else 0)
-        excluded=cfg.get('_excluded_goals',[])
         while q and depth<=max_depth:
             layer=list(q)
             q.clear()
@@ -216,22 +296,17 @@ def plan(snapshot,pose,cfg):
             if goal is not None:break
             for i in layer:
                 for j in neighbors(i,w,h):
-                    if cells[j]==0 and j not in source:source[j]=source[i];q.append(j)
+                    if cells[j]==0 and j not in closed and j not in source:source[j]=source[i];q.append(j)
             depth+=1
         if goal is not None:
-            # The source cell can move along the same frontier on every scan.
-            # Remember a representative of the cluster, not just the last pose.
-            mean_x=sum(i%w for i in group)/len(group)
-            mean_y=sum(i//w for i in group)/len(group)
-            anchor=world(min(group,key=lambda i:((i%w-mean_x)**2+(i//w-mean_y)**2,i)))
             repeats=sum(math.hypot(anchor[0]-x,anchor[1]-y)<.45 for x,y in cfg.get('_recent_frontiers',()))
             score=cost[goal]*cell-.05*min(len(group),20)+min(3.,1.2*repeats)
             if best is None or score<best[0]:best=(score,goal,source[goal],heading);frontier_anchor=anchor
-    # White means observed free, not that the robot entered that room. A
-    # 360-degree scan can reveal an entire room from its doorway, so visit
-    # reachable interior viewpoints even while other frontiers remain.
+    # A reachable observation goal takes priority over driving previously
+    # mapped floor. Visiting such floor remains a bounded fallback.
     visiting=False
-    if cfg.get('visit_known_space',False) and nav2:
+    refinement = None
+    if best is None and cfg.get('visit_known_space',False) and nav2:
         visited=bytearray(n)
         for vx,vy in [*cfg.get('_visited_poses',[]),(pose['x_m'],pose['y_m'])]:
             dx,dy=vx-origin[0],vy-origin[1]
@@ -257,7 +332,7 @@ def plan(snapshot,pose,cfg):
         for i in uncovered:
             ux=(i%w+.5)*cell;uy=(i//w+.5)*cell
             wx,wy=origin[0]+c*ux-s*uy,origin[1]+s*ux+c*uy
-            if not excluded_goal(wx,wy,cfg.get('_excluded_goals',[])):candidates.append(i)
+            if not excluded_goal(wx,wy,excluded):candidates.append(i)
         if candidates:
             # A region with appreciable unvisited floor gets a goal inside it,
             # rather than another observation point outside the door. Keep a
@@ -278,26 +353,26 @@ def plan(snapshot,pose,cfg):
                         if j in remaining:remaining.remove(j);region.append(j);queue.append(j)
                 if len(region)*cell*cell>=minimum_area:
                     nearby.extend(i for i in region if i in interior and cost[i]*cell<=6.)
-            # A genuinely new observation point still takes priority over
-            # walking known floor. Prefer a compact unvisited room only when
-            # the best frontier viewpoint is already covered by the physical
-            # traversal history (or there is no frontier goal at all).
-            frontier_covered=best is None or distance_to_path[best[1]]<=threshold
-            if nearby and frontier_covered:
+            if nearby:
                 goal=min(nearby,key=lambda i:(cost[i]*cell-1.5*min(2.,distance_to_path[i]*cell),i))
-                best=(cost[goal]*cell,goal,goal,approach_heading(goal));visiting=True
-            elif best is None:
+            else:
                 goal=min(candidates,key=lambda i:(cost[i],-distance[i],i))
-                best=(cost[goal]*cell,goal,goal,approach_heading(goal));visiting=True
-        elif not clusters and not uncovered:
+            if not clusters and small_edges:
+                edges = [group for group in small_edges if all(i in parents for i in group)
+                         and not excluded_goal(*cluster_anchor(group), deferred_anchors)]
+                refinement = _refinement_viewpoint(edges, cells, w, h, nearby or candidates, cost, goal, threshold)
+                if refinement is not None:
+                    goal = refinement
+            best=(cost[goal]*cell,goal,goal,approach_heading(goal));visiting=True
+        elif not clusters and not uncovered and not deferred:
             result.update(state='NO_FRONTIERS',reason='OBSERVED_AND_VISITED_REACHABLE_SPACE')
             return result
     relocating=False
-    if best is None and clusters and nav2 and cfg.get('_excluded_goals'):
+    if best is None and attempted_groups and nav2 and cfg.get('_excluded_goals'):
         # A failed frontier does not require waiting at the same scan origin.
         # Choose another known-free viewpoint; Nav2 still validates the actual
         # oriented footprint and the entire route before authorizing motion.
-        excluded=cfg['_excluded_goals'];recent=excluded[-1]
+        recent=cfg['_excluded_goals'][-1]
         failed_heading=math.atan2(recent[1]-pose['y_m'],recent[0]-pose['x_m'])
         viewpoints=[]
         for i in parents:
@@ -312,17 +387,30 @@ def plan(snapshot,pose,cfg):
         if viewpoints:
             _,goal=min(viewpoints);best=(cost[goal]*cell,goal,goal,approach_heading(goal));visiting=relocating=True
     if best is None:
+        if deferred:
+            result['reason'] = 'FRONTIER_CLUSTER_DEFERRED'
+            return result
         result['reason']='FRONTIERS_UNREACHABLE' if cfg.get('_excluded_goals') else 'FRONTIERS_BLOCKED_BY_FOOTPRINT';return result
     _,goal,frontier,goal_yaw=best
     path=[];i=goal
     while i is not None:path.append(world(i));i=parents[i]
     path.reverse();gx,gy=world(goal);fx,fy=world(frontier)
     approach=math.atan2(gy-path[-2][1],gx-path[-2][0]) if len(path)>1 else pose['yaw_rad']
-    result.update(state='FRONTIERS_PRESENT',reason='REOBSERVE_FROM_NEW_VIEWPOINT' if relocating else 'VISIT_UNTRAVERSED_FREE_SPACE' if visiting else 'APPROACH_FRONTIER',path=path,
+    reason = 'APPROACH_FRONTIER'
+    if relocating:
+        reason = 'REOBSERVE_FROM_NEW_VIEWPOINT'
+    elif refinement is not None:
+        reason = 'REOBSERVE_SMALL_EDGE'
+    elif visiting:
+        reason = 'VISIT_UNTRAVERSED_FREE_SPACE'
+    result.update(state='FRONTIERS_PRESENT',reason=reason,path=path,
                   goal=dict(x_m=gx,y_m=gy,yaw_rad=approach if visiting else goal_yaw),
                   planning_grid=dict(width=w,height=h,cell=cell,origin=origin,
                       safe=safe))
     if not visiting and frontier_anchor is not None:result['goal']['frontier_anchor']=frontier_anchor
+    if nav2 and cfg.get('vehicle') == 'rigid':
+        from .mapping_doorway import find_passage
+        result['passage'] = find_passage(snapshot, pose, path, cfg)
     return result
 
 
@@ -357,24 +445,35 @@ class Tracker:
                         'seed_obstacle_clearance_m','seed_unknown_clearance_m','seed_body_clear','seed_block_kind') if k in r})
 
 
+PLAN_SOFT_LIMIT_SEC = 3.
+PLAN_HARD_LIMIT_SEC = 6.
+
+
 class FrontierWorker:
     """Planning runs outside the MQTT/lease loop; stale plans never drive."""
     def __init__(self,cfg):
         self.cfg=cfg;self.run=None;self.task=None;self.tracker=Tracker(cfg)
         self.submitted_at=self.observed_at=0.;self.pending_revision=None
         self.observed_revision=None
+        self.late_retry=False
         self.hold_at=None;self.hold_signature=None
-        self.excluded=[];self.replan=False
+        self.excluded=[];self.deferred=[];self.replan=False
+        self.blocked_passages = []
         self.visited=[];self.recent_frontiers=[]
 
-    def reset(self,run):
+    def reset(self,run,*,keep_visited=False):
         if self.task:self.task.cancel()
         self.run=run;self.task=None;self.tracker=Tracker(self.cfg)
         self.submitted_at=self.observed_at=0.
         self.observed_revision=None
+        self.late_retry=False
         self.hold_at=None;self.hold_signature=None
         self.excluded=[];self.replan=False
-        self.visited=[];self.recent_frontiers=[]
+        if not keep_visited:
+            self.visited = []
+            self.deferred = []
+            self.blocked_passages = []
+        self.recent_frontiers=[]
 
     def exclude_goal(self,goal,now,ttl=30.,radius=.35):
         self.excluded.append((goal['x_m'],goal['y_m'],now+ttl,radius));self.excluded=self.excluded[-64:]
@@ -384,11 +483,23 @@ class FrontierWorker:
             self.recent_frontiers=self.recent_frontiers[-16:]
         self.invalidate_plan()
 
+    def defer_cluster(self, goal, now, ttl=30., *, passage=None):
+        """Pause the failed frontier and nearby viewpoints for this run only."""
+        point = (goal['x_m'], goal['y_m'])
+        anchor = tuple(goal.get('frontier_anchor') or point)
+        self.deferred.append((anchor, point, now + ttl))
+        self.deferred = self.deferred[-64:]
+        if passage is not None:
+            self.blocked_passages.append((passage, now + ttl))
+            self.blocked_passages = self.blocked_passages[-16:]
+        self.invalidate_plan()
+
     def invalidate_plan(self):
         # Do not corrupt the timestamp of a plan still running in the executor.
         # Discard that result and submit a new plan with the exclusion applied.
         self.replan=True
         self.tracker.result=None
+        self.tracker.complete=False
 
     def no_progress(self,now,holding):
         signature=self.tracker.progress_signature
@@ -399,11 +510,14 @@ class FrontierWorker:
         self.hold_signature=signature
         return now-self.hold_at>=min(self.cfg['frontier_no_progress_sec'],self.cfg['blocked_timeout_sec'])
 
-    def poll(self,snapshot,pose,revision,now,run,elapsed,travel):
-        if self.run!=run:self.reset(run)
+    def record_visit(self, pose):
         point=(pose['x_m'],pose['y_m'])
         if not self.visited or math.hypot(point[0]-self.visited[-1][0],point[1]-self.visited[-1][1])>=.15:
             self.visited.append(point);self.visited=self.visited[-4096:]
+
+    def poll(self,snapshot,pose,revision,now,run,elapsed,travel):
+        if self.run!=run:self.reset(run)
+        self.record_visit(pose)
         if self.task and self.task.done():
             finished=self.task
             self.task=None
@@ -414,20 +528,35 @@ class FrontierWorker:
                 # Polling pauses during room exit. A superseded plan's age
                 # includes that pause and cannot time out the next plan.
                 if not self.replan:
-                    if now-self.submitted_at>3.:return None,'EXPLORATION_PLAN_TIMEOUT'
-                    self.observed_at=now
-                    self.observed_revision=self.pending_revision
-                    self.tracker.observe(result,now,self.pending_revision,elapsed,travel)
-        if self.task and now-self.submitted_at>3.:return None,'EXPLORATION_PLAN_TIMEOUT'
+                    age=now-self.submitted_at
+                    if age>PLAN_SOFT_LIMIT_SEC:
+                        if self.late_retry or age>=PLAN_HARD_LIMIT_SEC:return None,'EXPLORATION_PLAN_TIMEOUT'
+                        self.late_retry=True
+                        self.invalidate_plan()
+                    else:
+                        self.late_retry=False
+                        self.observed_at=now
+                        self.observed_revision=self.pending_revision
+                        self.tracker.observe(result,now,self.pending_revision,elapsed,travel)
+        if self.task and now-self.submitted_at>PLAN_SOFT_LIMIT_SEC:
+            # asyncio cancellation cannot stop the thread already tracing the
+            # map. Give it a bounded grace interval without spawning a second
+            # planner or starting a new goal from its overdue result.
+            if self.late_retry or now-self.submitted_at>=PLAN_HARD_LIMIT_SEC:return None,'EXPLORATION_PLAN_TIMEOUT'
+            return None,None
         if self.task is None and (self.replan or self.tracker.result is None or now-self.submitted_at>=1.):
             self.replan=False
             self.pending_revision=revision;self.submitted_at=now
             self.excluded=[g for g in self.excluded if now<g[2]]
+            self.deferred = [group for group in self.deferred if now < group[2]]
+            self.blocked_passages = [item for item in self.blocked_passages if now < item[1]]
             self.recent_frontiers=[g for g in self.recent_frontiers if now<g[2]]
             options={**self.cfg,'_excluded_goals':[(x,y,radius) for x,y,_,radius in self.excluded],
+                     '_blocked_passages':[door for door, _ in self.blocked_passages],
+                     '_deferred_clusters':[(anchor, point) for anchor, point, _ in self.deferred],
                      '_recent_frontiers':[(x,y) for x,y,_ in self.recent_frontiers], '_visited_poses':list(self.visited)}
             self.task=asyncio.create_task(asyncio.to_thread(plan,snapshot,dict(pose),options))
-        if self.tracker.result and now-self.observed_at>3.:return None,'EXPLORATION_PLAN_STALE'
+        if self.tracker.result and now-self.observed_at>PLAN_SOFT_LIMIT_SEC:return None,None
         return self.tracker.result,None
 
 

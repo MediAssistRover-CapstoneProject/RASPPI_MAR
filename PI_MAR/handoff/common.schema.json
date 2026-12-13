@@ -363,6 +363,22 @@
             "manual_control": {
               "type": "object",
               "properties": {
+                "configured_source": {
+                  "enum": ["local", "mqtt", "gamepad", "auto"]
+                },
+                "reason": {
+                  "type": "string",
+                  "pattern": "^[A-Z][A-Z0-9_]{0,63}$"
+                },
+                "sample_age_sec": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "max_run_sec": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 10
+                },
                 "source": {
                   "enum": [
                     "local",

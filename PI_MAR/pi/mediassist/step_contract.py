@@ -31,7 +31,7 @@ PARAMS = {
         "action": text(["LOCK_COMPARTMENT", "UNLOCK_COMPARTMENT"]),
         "authorization": obj({"mode": text(["STAFF_VERIFIED"]),
             "verification_id": UUID_SCHEMA, "actor_account_id": UUID_SCHEMA,
-            "purpose": text(["DELIVERY_SENDER", "DELIVERY_RECEIVER"]),
+            "purpose": text(["DELIVERY_SENDER", "DELIVERY_RECEIVER", "DELIVERY_SOS"]),
             "valid_until": {"type": "string", "format": "date-time"}})},
         ["compartment_id", "action"]),
     "EXECUTE_SENSING": obj({"sensing_type": text(["ROBOT_HEALTH", "SIDE_CLEARANCE",

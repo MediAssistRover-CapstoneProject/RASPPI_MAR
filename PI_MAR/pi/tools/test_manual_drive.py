@@ -79,12 +79,15 @@ class ManualTests(unittest.TestCase):
         self.assertFalse(m.gamepad.armed)
 
     def test_shutdown_recovery_and_missing_source_block_local_manual(self):
-        for variant in ('inhibit','recovery','source','sensor'):
+        for variant in ('inhibit','recovery','source','sensor','pose_reseed'):
             m=self.manager()
             if variant=='inhibit':m.manual_inhibited=True
             if variant=='recovery':m.state['state']='RECOVERY_REQUIRED'
             if variant=='source':m.adapter.node.get_publishers_info_by_topic.return_value=[]
             if variant=='sensor':m.adapter.health=lambda:{'sensors_ready':False}
+            if variant=='pose_reseed':
+                m.adapter.telemetry=lambda:{'odom_speed':{'age_sec':.01},
+                                           'localization':{'reason':'POSE_RESEED_REQUIRED'}}
             with patch.dict(sys.modules,ROS),patch('mediassist.manual_drive.time.monotonic',return_value=10.4):
                 m.manual_drive.tick(m,False,True)
             self.assertFalse(m.adapter.lease_message.call_args.args[0],variant)

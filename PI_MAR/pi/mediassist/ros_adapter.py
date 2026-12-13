@@ -14,6 +14,7 @@ from .cargo_recovery import CargoRecovery
 # One 2.5 cm map cell of post-turn correction must not negate a completed Spin.
 POST_ALIGNMENT_POSITION_TOLERANCE_M=.125
 PLANNER_NO_ROUTE_TOPIC = '/mediassist/navigation/planner_no_route'
+POSE_RESEED_REQUIRED = 'POSE_RESEED_REQUIRED'
 
 
 def planner_goal_key(goal):
@@ -161,6 +162,9 @@ class RosAdapter(CargoRecovery):
             state=self.telemetry()
         if getattr(self,'localization_required',False):
             quality=state.get('localization',{})
+            if quality.get('reason')==POSE_RESEED_REQUIRED:
+                self.hold_navigation_velocity()
+                return False
             if quality.get('ready') is True and quality.get('reason')=='TRACKING_SCAN_GRACE':
                 # A brief, bounded quality dip slows the same Nav2 goal before
                 # holding it. Do not reset AMCL or race ahead at full speed.
@@ -308,7 +312,21 @@ class RosAdapter(CargoRecovery):
         try:
             if len(msg.data)>16384:return
             status=json.loads(msg.data)
-            if isinstance(status,dict):self._sample('localization_status',status)
+            if not isinstance(status,dict):return
+            with self.lock:
+                self.samples['localization_status']=(status,time.monotonic())
+                context=getattr(self,'active_navigation_context',None)
+                observed=status.get('observed_at_sec')
+                revision=status.get('initialization_revision')
+                reasons=status.get('reasons')
+                if (getattr(self,'localization_required',False) and isinstance(context,dict)
+                        and type(revision) is int and revision>0 and revision==context.get('initialization_revision')
+                        and all(status.get(k)==context.get(k) for k in ('session_id','map_id','map_asset_hash'))
+                        and status.get('ready') is False
+                        and (status.get('reason')=='POSE_JUMP' or isinstance(reasons,list) and 'POSE_JUMP' in reasons)
+                        and type(observed) in (int,float)
+                        and -.5<=self.node.get_clock().now().nanoseconds/1e9-observed<=1.5):
+                    self.pose_reseed_revision=revision
         except (ValueError,TypeError):pass
 
     def _controller_blockage_sample(self,msg):
@@ -356,7 +374,9 @@ class RosAdapter(CargoRecovery):
         return report
 
     def telemetry(self):
-        with self.lock: snapshot = dict(self.samples)
+        with self.lock:
+            snapshot = dict(self.samples)
+            reseed_revision = getattr(self,'pose_reseed_revision',None)
         snapshot.pop('controller_blockage',None)
         now = time.monotonic()
         data = {key: {"value": v if not isinstance(v, float) or math.isfinite(v) else None,
@@ -398,7 +418,26 @@ class RosAdapter(CargoRecovery):
                 if valid and data['map_pose']['fresh']:
                     data['map_pose']['value'].update(navigation_session_id=context['session_id'],initialization_revision=status.get('initialization_revision',0))
                 else:data['map_pose']={'value':None,'fresh':False,'age_sec':None}
+                if valid and reseed_revision is not None:
+                    quality=data['localization']
+                    verified=False
+                    if (type(quality['initialization_revision']) is int
+                            and quality['initialization_revision']>reseed_revision and status.get('mode')=='seed'
+                            and quality['reason']=='LOCALIZED' and data['map_pose']['fresh']):
+                        with self.lock:
+                            if (self.pose_reseed_revision==reseed_revision
+                                    and self.samples.get('localization_status', (None,))[0] is status):
+                                self.pose_reseed_revision=None
+                                verified=True
+                    if not verified:
+                        quality.update(ready=False,reason=POSE_RESEED_REQUIRED)
+                        data['map_pose']={'value':None,'fresh':False,'age_sec':None}
         return data
+
+    def require_navigation_reseed_if_jumped(self,state,code):
+        if state.get('localization',{}).get('reason')==POSE_RESEED_REQUIRED:
+            self.hold_navigation_velocity()
+            raise StepError(code,details={'causeCode':POSE_RESEED_REQUIRED})
 
     def check_capabilities(self, wf):
         if wf["code"] not in self.cfg["allowed_workflows"]: raise StepError("WORKFLOW_NOT_COMMISSIONED")
@@ -417,14 +456,17 @@ class RosAdapter(CargoRecovery):
             await asyncio.sleep(0.02)
         return future.result()
 
-    def lease_message(self, enabled, speed=0.0):
+    def lease_message(self, enabled, speed=0.0, *, mapping_escape_velocity=None):
         from std_msgs.msg import String
         if not self.rclpy.ok(context=self.node.context):
             if enabled:
                 raise StepError("ROS_CONTEXT_UNAVAILABLE")
             return False
         enabled = enabled and getattr(self, 'fall_motion_hold', None) is None
-        self.lease.publish(String(data=json.dumps({"enabled": enabled, "max_speed_mps": speed if enabled else 0.0})))
+        payload={"enabled": enabled, "max_speed_mps": speed if enabled else 0.0}
+        if enabled and mapping_escape_velocity is not None:
+            payload["mapping_escape_velocity"]=mapping_escape_velocity
+        self.lease.publish(String(data=json.dumps(payload)))
         return True
 
     def mark_motion_uncertain(self, reason):
@@ -947,6 +989,7 @@ class RosAdapter(CargoRecovery):
         while time.monotonic()<deadline:
             self.lease_message(False)
             state=self.telemetry()
+            self.require_navigation_reseed_if_jumped(state,'LOCALIZATION_LOST_AT_GOAL')
             ready=self._navigation_context(allow_localization_pause=True,state=state)
             sample=state.get('map_pose',{})
             pose_ready=ready and sample.get('fresh') is True
@@ -1064,6 +1107,7 @@ class RosAdapter(CargoRecovery):
                     if result.done():break
                 if time.monotonic()-started>allowance+2:raise StepError('FINAL_ALIGNMENT_TIMEOUT')
                 self._check_graph();state=self.telemetry()
+                self.require_navigation_reseed_if_jumped(state,'LOCALIZATION_LOST_AT_GOAL')
                 ready=self._navigation_context(allow_localization_pause=True,state=state)
                 pose=state.get('map_pose',{})
                 self.navigation_diagnostic(state,'FINAL_ALIGNING')
@@ -1157,6 +1201,7 @@ class RosAdapter(CargoRecovery):
                             self.node.get_logger().warning('NAV_PLAN_DISPLAY_REJECTED '+exc.code)
                     path_reported_at=time.monotonic()
                 state = self.telemetry()
+                self.require_navigation_reseed_if_jumped(state,'LOCALIZATION_LOST')
                 context_ready=self._navigation_context(allow_localization_pause=True,state=state)
                 self._localization_progress(state,time.monotonic())
                 self.navigation_diagnostic(state,'TRACKING' if context_ready and state['map_pose']['fresh'] else 'HOLD_LOCALIZATION')
@@ -1266,7 +1311,7 @@ class RosAdapter(CargoRecovery):
         self.navigation_guidance_path = None
         self.navigation_obstacle_route = None
         self.navigation_guidance_tracking = False
-        self.cargo_escape_used=False
+        self.cargo_escape_attempts=0
         self.cargo_arrival_reposition_used=False
         self.localization_recovery_attempts=0
         self.localization_progress_anchor=None

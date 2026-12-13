@@ -16,7 +16,7 @@ from pathlib import Path
 from configure_mapping import ROOT, load, stopped_configuration
 from mediassist.autonomous_mapping import configuration as autonomy_configuration
 from mediassist.configuration import validate_config
-from mediassist.gamepad import configuration as gamepad_configuration
+from mediassist.gamepad import MAX_HOLD_SEC, configuration as gamepad_configuration
 from mediassist.localization import configuration as localization_configuration
 from mediassist.navigation_geometry import session_geometry
 from mediassist.worker_config import camera_config
@@ -84,7 +84,7 @@ def construct(cfg, hardware, *, mapping_speed, camera_backend, camera_fps=15.,
         1.9 * hw['max_speed_mps'])
     pad = gamepad_configuration(mapping)
     pad.update(layout='vendor_mecanum', linear_axis=1, lateral_axis=0,
-               angular_axis=2, session_required=False, max_run_sec=5.,
+               angular_axis=2, session_required=False, max_run_sec=MAX_HOLD_SEC,
                forward_mps=manual_speed, reverse_mps=min(manual_speed, reverse_speed),
                lateral_mps=manual_speed, angular_rps=manual_angular,
                linear_accel=.8, angular_accel=3.)

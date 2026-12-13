@@ -23,6 +23,8 @@ class StepStore:
             status TEXT NOT NULL, result TEXT);
           CREATE TABLE IF NOT EXISTS worker_commands(
             command_id TEXT PRIMARY KEY, hash TEXT NOT NULL, ack_id TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS cancel_checks(
+            command_id TEXT PRIMARY KEY, deadline TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS navigation_guidance(
             step_id TEXT NOT NULL, cue_id TEXT NOT NULL, status TEXT NOT NULL,
             result TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(step_id,cue_id));
@@ -108,8 +110,20 @@ class StepStore:
 
     def remember_command(self, command, event):
         with self.db:
+            if command["commandType"] == "CANCEL_STEP":
+                prior = self.db.execute("SELECT ack_id FROM worker_commands WHERE command_id=?",
+                                        (command["commandId"],)).fetchone()
+                if prior:
+                    self.db.execute("UPDATE worker_outbox SET superseded_by=? WHERE message_id=?",
+                                    (event["messageId"], prior[0]))
+                self.db.execute("INSERT OR REPLACE INTO cancel_checks VALUES(?,?)",
+                                (command["commandId"], command["expiresAt"]))
+                if prior:
+                    self.db.execute("UPDATE worker_commands SET ack_id=? WHERE command_id=?",
+                                    (event["messageId"], command["commandId"]))
+                    return
             self.db.execute("INSERT INTO worker_commands VALUES(?,?,?)",
-                (command["commandId"],self.command_digest(command),event["messageId"]))
+                            (command["commandId"], self.command_digest(command), event["messageId"]))
 
     @staticmethod
     def command_digest(command):
@@ -118,13 +132,23 @@ class StepStore:
                            if key not in ('expiresAt', 'transportSessionId')})
         return digest(command)
 
-    def cached_command(self, command):
-        row = self.db.execute("SELECT hash,ack_id FROM worker_commands WHERE command_id=?",
+    def cached_command(self, command, *, recheck_cancel=False):
+        row = self.db.execute(
+            "SELECT c.hash,c.ack_id,o.body,t.deadline FROM worker_commands c "
+            "LEFT JOIN worker_outbox o ON o.message_id=c.ack_id "
+            "LEFT JOIN cancel_checks t ON t.command_id=c.command_id WHERE c.command_id=?",
                               (command["commandId"],)).fetchone()
         if not row:
             return None
         if row[0] != self.command_digest(command) and row[0] != digest(command):
             raise StepError("COMMAND_ID_CONFLICT")
+        if recheck_cancel and row[2]:
+            from .contracts import parse_timestamp
+            ack = json.loads(row[2])
+            last_check = row[3] or ack["occurredAt"]
+            if (ack["payload"].get("accepted") is False
+                    and parse_timestamp(command["expiresAt"]) > parse_timestamp(last_check)):
+                return None
         with self.db:
             self.db.execute("UPDATE worker_outbox SET acked=0 WHERE message_id=?", (row[1],))
         return row[1]

@@ -76,6 +76,23 @@ class InputTests(unittest.TestCase):
         self.assertEqual(velocity, (0., 0.))
         self.assertFalse(item.armed)
 
+    def test_auto_gamepad_allows_ten_seconds_but_requires_neutral_afterwards(self):
+        item = GamepadInput(configuration({'control_source':'auto'}))
+        arm(item)
+        for i in range(200):
+            now = 10.5 + i*.05
+            item.feed([0., 1.], now)
+            self.assertEqual(item.current(SESSION, True, now), (.10, 0.))
+        item.feed([0., 1.], 20.5)
+        self.assertEqual(item.current(SESSION, True, 20.5), (0., 0.))
+        self.assertEqual(item.status(20.55)['reason'],'RUN_LIMIT_RETURN_NEUTRAL')
+        self.assertEqual(item.status(20.55)['sample_age_sec'],.05)
+        item.feed([0., 1.],20.6)
+        self.assertEqual(item.current(SESSION,True,20.6),(0.,0.))
+        arm(item,start=21.)
+        item.feed([0., 1.],21.4)
+        self.assertEqual(item.current(SESSION,True,21.4),(.10,0.))
+
     def test_web_stop_and_new_session_never_resume_held_command(self):
         for kind in ('stop', 'session', 'blocked'):
             item = pad(); arm(item); item.feed([0., 1.], 10.4)

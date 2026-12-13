@@ -22,6 +22,8 @@ MESSAGES = {
 
 
 class StaffFaceScanner(StaffQrScanner):
+    hint_log = 'STAFF_FACE_HINT'
+
     # Reuse the ROS-owned camera subscription lifecycle, without requiring a QR decoder.
     def __init__(self, worker):
         self.worker = worker
@@ -52,6 +54,8 @@ class StaffFaceScanner(StaffQrScanner):
         selected = verified = None
         next_submit = next_hint = started = 0.
         last_frame = None
+        pending_hint = None
+        mismatch_reported = False
         try:
             while True:
                 window = self.window(session)
@@ -62,6 +66,8 @@ class StaffFaceScanner(StaffQrScanner):
                     started = time.monotonic()
                     last_frame = None
                     next_hint = started
+                    pending_hint = 'CENTER'
+                    mismatch_reported = False
                 if window is None or window == verified:
                     await asyncio.sleep(.15)
                     continue
@@ -74,9 +80,13 @@ class StaffFaceScanner(StaffQrScanner):
                         continue
                 if self.hint_task is not None and self.hint_task.done():
                     await self.stop_hint()
-                if time.monotonic() >= next_hint and self.hint_task is None:
-                    self.hint_task = asyncio.create_task(self.play_hint(session, window, 'CENTER'))
-                    next_hint = time.monotonic() + 10
+                if pending_hint and self.hint_task is None:
+                    now = time.monotonic()
+                    if now >= next_hint or pending_hint == 'NO_MATCH' and not mismatch_reported:
+                        self.hint_task = asyncio.create_task(self.play_hint(session, window, pending_hint))
+                        mismatch_reported |= pending_hint == 'NO_MATCH'
+                        pending_hint = None
+                        next_hint = now + 10
                 sample = self.preview.take_sample(.5)
                 if (sample is None or sample[6] < started or sample[6] == last_frame
                         or time.monotonic() < next_submit):
@@ -108,10 +118,10 @@ class StaffFaceScanner(StaffQrScanner):
                         await self.stop_hint()
                         await self.set_preview(False)
                         logging.info('STAFF_FACE_VERIFIED job=%s step=%s', window[0], window[1])
-                    elif result.get('reason') in MESSAGES and time.monotonic() >= next_hint - 5:
-                        await self.stop_hint()
-                        self.hint_task = asyncio.create_task(self.play_hint(session, window, result['reason']))
-                        next_hint = time.monotonic() + 10
+                    else:
+                        reason = result.get('reason')
+                        if reason in MESSAGES and pending_hint != 'NO_MATCH':
+                            pending_hint = reason
                 except Exception as exc:
                     logging.info('STAFF_FACE_RETRY code=%s', getattr(exc, 'code', type(exc).__name__))
                 await asyncio.sleep(.1)

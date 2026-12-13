@@ -4,6 +4,8 @@ import threading
 
 from .contracts import StepError
 
+MAX_HOLD_SEC = 10.
+
 
 def configuration(mapping):
     value = mapping.setdefault('gamepad', {})
@@ -14,7 +16,8 @@ def configuration(mapping):
                 'layout': 'legacy', 'session_required': True, 'lateral_axis': 0, 'lateral_sign': 1,
                 'lateral_mps': .10, 'linear_accel': .6, 'angular_accel': 2.,
                 'deadzone': .15, 'forward_mps': .10, 'reverse_mps': .08,
-                'angular_rps': .35, 'timeout_sec': .25, 'neutral_hold_sec': .30, 'max_run_sec': 3.}
+                'angular_rps': .35, 'timeout_sec': .25, 'neutral_hold_sec': .30,
+                'max_run_sec': MAX_HOLD_SEC if mapping.get('control_source') == 'auto' else 3.}
     for key, default in defaults.items():
         value.setdefault(key, default)
     if value['layout'] not in ('legacy','vendor_mecanum') or type(value['session_required']) is not bool:
@@ -35,7 +38,7 @@ def configuration(mapping):
     for key, low, high in (('deadzone', .05, .30), ('forward_mps', .02, .30 if extended else .15),
                            ('reverse_mps', .02, .30 if extended else .10), ('angular_rps', .10, 2.0 if extended else .50),
                            ('lateral_mps', .02, .30),('linear_accel',.25,1.),('angular_accel',.8,3.),
-                           ('timeout_sec', .10, .25), ('neutral_hold_sec', .20, 1.), ('max_run_sec', 0., 5.)):
+                           ('timeout_sec', .10, .25), ('neutral_hold_sec', .20, 1.), ('max_run_sec', 0., MAX_HOLD_SEC)):
         number = value[key]
         if type(number) not in (int, float) or not math.isfinite(number) or not low <= number <= high:
             raise StepError('INVALID_GAMEPAD_CONFIG', key)
@@ -135,7 +138,10 @@ class GamepadInput:
                 return vx,0. if abs(y)<=.02 else y*self.cfg['lateral_mps'],wz
             return vx,wz
 
-    def status(self):
+    def status(self, now=None):
         with self.lock:
-            return {'source': 'gamepad', 'reason': self.reason, 'armed': self.armed,
-                    'mapping_session_id': self.session}
+            value = {'source': 'gamepad', 'reason': self.reason, 'armed': self.armed,
+                     'mapping_session_id': self.session}
+            if now is not None and self.received is not None and now >= self.received:
+                value['sample_age_sec'] = round(now - self.received, 3)
+            return value

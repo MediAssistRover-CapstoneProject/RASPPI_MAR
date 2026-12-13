@@ -47,7 +47,6 @@ class FaceScannerTests(unittest.IsolatedAsyncioTestCase):
         scanner = self.scanner
         scanner.preview = None
         scanner.hint_task = None
-        scanner.stop_hint = AsyncMock()
         scanner.play_hint = AsyncMock()
         preview = N(take_sample=lambda age: (b'pixels', 100, 100, 300, 'bgr8', 'now', time.monotonic()))
         failed_open = False
@@ -80,6 +79,28 @@ class FaceScannerTests(unittest.IsolatedAsyncioTestCase):
     async def test_mismatch_rate_limited(self):
         request = await self.exercise(b'{"verified":false,"reason":"NO_MATCH"}', .5)
         self.assertEqual(request.call_count, 1)
+        self.assertEqual([call.args[2] for call in self.scanner.play_hint.await_args_list],
+                         ['CENTER', 'NO_MATCH'])
+
+    async def test_prompt_releases_wake_even_when_playback_fails(self):
+        from mediassist.voice_runtime import VoiceRuntime
+        state = {'connected': True, 'status': 'IDLE'}
+        voice = VoiceRuntime.__new__(VoiceRuntime)
+        voice.reader = N(read=lambda: state)
+        voice.handoff = False
+        self.worker.set_handover_prompt = lambda active: state.update(handoverPromptActive=active)
+        self.scanner.guidance = {'messages': {'NO_MATCH': 'Try again'}, 'language_code': 'vi', 'volume': 75}
+
+        async def speak(params, playback_guard):
+            self.assertEqual(params['prompt_key'], 'STAFF_FACE_NO_MATCH')
+            self.assertTrue(playback_guard())
+            self.assertFalse(voice.available())
+            raise OSError('speaker unavailable')
+
+        self.worker.adapter.speech = N(speak=speak)
+        with patch('mediassist.media_runtime.audio_reserved', return_value=False):
+            await self.scanner.play_hint(self.session, self.scanner.window(self.session), 'NO_MATCH')
+            self.assertTrue(voice.available())
 
     async def test_encoder_recovers_without_sending_invalid_frame(self):
         request = await self.exercise(b'{"verified":true}', 1.4, encode_failure=True)

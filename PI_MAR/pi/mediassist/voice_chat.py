@@ -30,8 +30,8 @@ from .voice_capture import recording_cue
 from .voice_client import MAX_WAV, VoiceClient, VoiceHTTPS
 from .voice_actions import ASK_MORE_REPLY, VoiceActions, changes_destination, refuses_navigation, words
 
-INTRO='Xin chào, bạn cần MAR giúp gì không?'
-GOODBYE='Phiên trò chuyện đã kết thúc. Khi cần hỗ trợ, hãy gọi MAR.'
+INTRO='Xin chào, tôi là MAR. Bạn cần hỗ trợ gì tại khoa ngoại trú?'
+GOODBYE='Phiên trò chuyện đã kết thúc. Khi cần hỗ trợ, hãy nói Mờ A.'
 HISTORY_LOCK=threading.RLock()
 _PROFILE_CURRENT=object()
 
@@ -660,7 +660,7 @@ async def wait_wake(port):
             await asyncio.sleep(.05)
 
 
-async def wait_for_wake(worker,ai):
+async def wait_for_wake(worker,ai,*,sos=False):
     settings=ai.config.get('wake',{})
     if not isinstance(settings,dict):raise StepError('VOICE_WAKE_CONFIG_INVALID')
     mode=settings.get('mode','serial')
@@ -679,7 +679,7 @@ async def wait_for_wake(worker,ai):
             return state.get('connected') and state.get('status') == 'BUSY'
 
         segmenter = WakeSegmenter(settings, patrol_busy=patrol_busy)
-    await wait_phrase(SpeechPlayer(worker['speech']),ai,settings,segmenter)
+    return await wait_phrase(SpeechPlayer(worker['speech']),ai,settings,segmenter,sos=sos)
 
 
 @contextmanager
@@ -835,6 +835,8 @@ async def _conversation(worker,config_path,start_now=True,once=True,max_turns=10
                                          if staff_query['intent']=='NAVIGATE' else None)
                                 spoken=await phrase_staff(text,staff_result,turns)
                                 result=staff_voice_result(staff_result,text,recheck,spoken)
+                    if result.get('intent')=='FAREWELL' and result.get('end_session') is True:
+                        result=dict(result,speech_text=GOODBYE)
                     reply=result['speech_text']
                     action=result.get('action')
                     if action and action.get('kind') in ('NAVIGATE','ESCORT') and refuses_navigation(text):

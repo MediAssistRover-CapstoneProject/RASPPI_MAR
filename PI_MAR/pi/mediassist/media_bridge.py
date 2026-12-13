@@ -206,6 +206,18 @@ class Bridge:
                 try:
                     # Treat SSE as a wake-up. Read current committed state once, avoiding snapshot/event races.
                     current=await self.client.current();session=current.get('session') if current.get('enabled') else None
+                    if (session and session.get('state') == 'RINGING' and session.get('mode') == 'ASSIST'
+                            and session.get('incidentId')):
+                        ringing = ('RINGING', session['sessionId'])
+                        if self.current_id == ringing:
+                            continue
+                        if self.call is not None:
+                            self.call.cancel()
+                            await asyncio.gather(self.call, return_exceptions=True)
+                        from .voice_sos import announce_sos_wait
+                        self.current_id = ringing
+                        self.call = asyncio.create_task(announce_sos_wait(self.worker.get('speech', {}), session['incidentId']))
+                        continue
                     target=session.get('sessionId') if session and session.get('state') in OPEN else None
                     if target==self.current_id and self.call is not None and not self.call.done():continue
                     if self.call is not None:

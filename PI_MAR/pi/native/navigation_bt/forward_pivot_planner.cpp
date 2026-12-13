@@ -254,6 +254,9 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
   std::vector<SE2Pose> roundCorners(const FootprintSweep & grid,const std::vector<SE2Pose> & input,
                                   const std::chrono::steady_clock::time_point & deadline) const {
     const auto route=compact(input);std::vector<SE2Pose> result;result.reserve(route.size());
+    // Rounded corners need space for tracking error in addition to the checked body.
+    // Keep the original straight sections and pivot through a tight doorway.
+    const double curve_reserve=std::max(.05,2.*turnReserve(grid));
     for (size_t i=0;i<route.size();) {
       size_t end=i;double planned_turn=0.;
       while (end+1<route.size() && std::hypot(route[end+1].x-route[i].x,route[end+1].y-route[i].y)<1e-6) {
@@ -287,7 +290,7 @@ class ForwardPivotPlanner : public nav2_core::GlobalPlanner {
                 if (j%8==0 && std::chrono::steady_clock::now()>=deadline) {clear=false;break;}
                 const double t=static_cast<double>(j)/steps;
                 const SE2Pose p{cx+radius*std::cos(phase+turn*t),cy+radius*std::sin(phase+turn*t),entry+turn*t};
-                if (!grid.sweepClear(arc.back(),p,turn/steps,turnReserve(grid))) {clear=false;break;}
+                if (!grid.sweepClear(arc.back(),p,turn/steps,curve_reserve)) {clear=false;break;}
                 arc.push_back(p);
               }
               if (!clear || !grid.sweepClear(result.empty()?previous:result.back(),before,0.) ||

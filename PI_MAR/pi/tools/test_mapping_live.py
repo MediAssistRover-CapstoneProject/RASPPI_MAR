@@ -32,6 +32,7 @@ class OverlayTests(unittest.IsolatedAsyncioTestCase):
     def test_end_on_candidate_requires_associated_anchors_and_stationary_depth_proof(self):
         from mediassist.patrol_fall import PatrolFallObserver
         observer=object.__new__(PatrolFallObserver);observer.camera_moving=Mock(return_value=False)
+        observer.last_stationary_limb=None
         observer.config={'depth':{'near_floor_max_height_m':.45}}
         observer.ground_height_m=None
         observer.patient_location=Mock(return_value={'xM':1.,'yM':2.,'floorHeightM':.2})
@@ -190,6 +191,26 @@ class OverlayTests(unittest.IsolatedAsyncioTestCase):
                        {'detections':[{**box,'confidence':float('nan')}]}, {'detections':[box]*9}):
             with self.subTest(change=change),self.assertRaises(ValueError):overlay_packet({**value,**change},S,9,now)
 
+    def test_pose_points_survive_hops_and_keep_priority_at_the_mtu(self):
+        from mediassist.media_runtime import overlay_packet,overlay_value
+        now=time.time()
+        keypoints={str(i):[.12+i/100,.75,.9] for i in range(17)}
+        keypoints['4']=[.1,.2,.1]
+        box=dict(bbox=[.1,.2,.3,.7],confidence=.8,state='PERSON',subject='DOLL',keypoints=keypoints)
+        boxes=[{**box,'track_id':i} for i in range(7)]
+        boxes.append({**box,'track_id':7,'state':'PERSON_ON_FLOOR'})
+        raw=dict(status='OK',width=640,height=480,captured_at=datetime.fromtimestamp(now,timezone.utc).isoformat(),
+                 detections=boxes)
+        clean=overlay_value(raw,now)
+        self.assertEqual(overlay_value(clean,now),clean)
+        payload=overlay_packet(clean,S,10,now)
+        self.assertLessEqual(len(payload),1200)
+        best=json.loads(payload)['detections'][0]
+        self.assertEqual(best['subject'],'DOLL')
+        self.assertEqual(best['track_id'],7)
+        self.assertEqual(len(best['joints']),16)
+        self.assertNotIn(4,{point[0] for point in best['joints']})
+
     async def test_slow_overlay_transport_cannot_accumulate_a_retry_queue(self):
         from mediassist.media_bridge import Bridge
         value=dict(status='OK',width=640,height=480,captured_at=datetime.now(timezone.utc).isoformat(),detections=[])
@@ -240,6 +261,7 @@ class OverlayTests(unittest.IsolatedAsyncioTestCase):
     async def test_fall_report_rejection_is_visible_without_secrets_or_state_flapping(self):
         from mediassist.patrol_fall import PatrolFallObserver
         observer=object.__new__(PatrolFallObserver)
+        observer.last_stationary_limb=None
         observer.config=dict(rate_hz=4,min_available_memory_mb=512,cooldown_sec=60,request_timeout_sec=.5,token_file='unused')
         observer.monitoring_session=S;observer.monitor_state=None;observer.work=None;observer.camera={}
         observer.monitor_counts=dict(no_frame=0,submitted=0,ok=0,failed=0,dropped=0)

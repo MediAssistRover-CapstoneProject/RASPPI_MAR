@@ -5,7 +5,10 @@ from .contracts import StepError
 POSE_RECOVERY_WINDOW_SEC = 1.0
 POSE_STABLE_SEC = .15
 LIDAR_COVERAGE_RECOVERY_SEC = .60
+LIDAR_STALE_GRACE_SEC = .25
 LIDAR_COVERAGE_RECOVERY_FRAMES = 3
+LIDAR_HOLD_MIN_RATIO = .60
+LIDAR_DRIVE_MIN_RATIO = .80
 
 
 def configuration(mapping):
@@ -103,8 +106,9 @@ def scan_view(scan, transform, cfg):
             nearest_lidar=min(nearest_lidar,distance)
             valid_bins.add(slot); valid += 1
             points.append((tx + distance * math.cos(a), ty + distance * math.sin(a)))
-        if len(bins) < 34 or len(valid_bins) < 33 or valid < selected * .8:
+        if len(bins) < 34 or len(valid_bins) < 33 or valid < selected * LIDAR_DRIVE_MIN_RATIO:
             return {'valid': False, 'reason': 'LIDAR_COVERAGE_NOT_READY',
+                    'nearest_lidar_m': nearest_lidar,
                     'angle_bins':len(bins),'valid_angle_bins':len(valid_bins),
                     'samples':selected,'valid_samples':valid}
         front = scan.range_max - f['front']
@@ -140,6 +144,34 @@ def scan_view(scan, transform, cfg):
                     rotation_clear=rotation_clear)
     except (ValueError,TypeError,AttributeError,KeyError):
         return {'valid': False, 'reason': 'LIDAR_INVALID'}
+
+
+def track_coverage_recovery(view, previous, max_age):
+    """Count consecutive driver frames, including dips between motion ticks."""
+    stamp = view.get('scan_stamp_ns')
+    previous = previous or {}
+    count = previous.get('coverage_good_frames')
+    last = previous.get('coverage_last_stamp_ns', previous.get('scan_stamp_ns', -1))
+    if not view['valid']:
+        total = view.get('samples', 0)
+        if not (view.get('reason') == 'LIDAR_COVERAGE_NOT_READY' and total > 0
+                and LIDAR_HOLD_MIN_RATIO * total <= view['valid_samples'] < LIDAR_DRIVE_MIN_RATIO * total):
+            if count is not None and count < LIDAR_COVERAGE_RECOVERY_FRAMES:
+                view['coverage_good_frames'] = 0
+                view['coverage_last_stamp_ns'] = max(last, stamp if stamp is not None else -1)
+            return
+        count = 0
+    elif count is None or count >= LIDAR_COVERAGE_RECOVERY_FRAMES:
+        return
+    elif stamp is not None and stamp > last:
+        count = 1 if (stamp - last) / 1e9 > max_age else count + 1
+    view['coverage_good_frames'] = count
+    view['coverage_last_stamp_ns'] = max(last, stamp if stamp is not None else -1)
+    view['coverage_wait'] = count < LIDAR_COVERAGE_RECOVERY_FRAMES
+
+
+def coverage_wait(view):
+    return bool(view and view.get('coverage_wait'))
 
 
 def braking_speed_cap(clearance_m, scan_age_sec, stop_margin_m):
@@ -227,13 +259,21 @@ class AutoMapper:
 
     def _clear_scan_hold(self):
         self.scan_hold_at=None
+        self.scan_hold_reason=None
+        self.extended_coverage_hold=False
         self.scan_recovery_stamp=None
         self.scan_recovery_frames=0
 
     def recoverable_scan(self,view,age):
-        return (view and not view.get('valid') and view.get('reason')=='LIDAR_COVERAGE_NOT_READY'
-                and 0<=age<=self.cfg['scan_max_age_sec']
-                and self.cfg['exploration_mode']=='frontier' and self.cfg['frontier_controller']=='nav2')
+        if not view or self.cfg['exploration_mode']!='frontier' or self.cfg['frontier_controller']!='nav2':
+            return False
+        cap=self.cfg['scan_max_age_sec']
+        if not view.get('valid'):
+            return view.get('reason')=='LIDAR_COVERAGE_NOT_READY' and 0<=age<=cap
+        # A recently valid scan can miss one update. Hold the motors and
+        # require distinct fresh scans before resuming the same run.
+        return (self.scan_hold_reason in (None,'LIDAR_STALE')
+                and cap<age<=cap+LIDAR_STALE_GRACE_SEC)
 
     def near_start(self, pose):
         return math.hypot(pose['x_m']-self.start_pose['x_m'],
@@ -256,14 +296,22 @@ class AutoMapper:
         if now - self.start_at >= self.duration: return self.stop('TIME_LIMIT')
         if not allowed: return self.stop(blocked_reason)
         fresh_scan=0 <= age <= self.cfg['scan_max_age_sec']
-        if fresh_scan and view and view.get('valid') and view.get('nearest_lidar_m',math.inf)<=self.cfg['lidar_stop_distance_m']:
+        if fresh_scan and view and view.get('nearest_lidar_m',math.inf)<=self.cfg['lidar_stop_distance_m']:
             return self.stop('LIDAR_OBSTACLE_WITHIN_10CM' if self.cfg['lidar_stop_distance_m']==.10 else 'LIDAR_OBSTACLE_WITHIN_STOP_DISTANCE')
         scan_error=(view.get('reason','LIDAR_NOT_READY') if view and not view.get('valid')
                     else 'LIDAR_STALE' if not view or not fresh_scan else None)
-        can_wait=self.recoverable_scan(view,age)
+        partial_hold=fresh_scan and coverage_wait(view)
+        if partial_hold:scan_error='LIDAR_COVERAGE_NOT_READY'
+        can_wait=partial_hold or self.recoverable_scan(view,age)
         if scan_error and not can_wait:return self.stop(scan_error)
         if gate is not None and not isinstance(gate,dict):return self.stop('GATE_INVALID_STATUS')
         gate_reason=gate.get('reason','UNKNOWN') if gate is not None else None
+        if (gate_reason=='BRAKING_SCAN_NOT_READY' and self.cfg['exploration_mode']=='frontier'
+                and self.cfg['frontier_controller']=='nav2' and fresh_scan and view and view.get('valid')
+                and self.scan_hold_at is None):
+            # The independent braking subscriber can observe the dip first.
+            self.scan_hold_at=now
+            self.scan_hold_reason='LIDAR_COVERAGE_NOT_READY'
         gate_scan_hold=(can_wait or self.scan_hold_at is not None) and gate_reason=='BRAKING_SCAN_NOT_READY'
         if gate is not None and not gate_scan_hold and gate_reason not in ('CLEAR','NO_LEASE','STALE_COMMAND','TURN_ENVELOPE_BLOCKED','TURN_SWEEP_SLOWDOWN','LIDAR_PADDING_ESCAPE'):
             if gate_reason in ('REAR_OBSTACLE','LIDAR_BRAKING_STOP'):
@@ -274,18 +322,28 @@ class AutoMapper:
                              else 'REPLANNING_LIDAR_BLOCKED');return (0.,0.)
             return self.stop('GATE_' + str(gate_reason))
         self.gate_blocked_at=None
-        if can_wait and self.scan_hold_at is None:self.scan_hold_at=now
+        if can_wait and (self.scan_hold_at is None or self.extended_coverage_hold and not partial_hold):
+            self.scan_hold_at=now
+            self.scan_hold_reason=scan_error
+            self.extended_coverage_hold=False
+        if partial_hold:
+            self.extended_coverage_hold=True
+            self.scan_hold_reason=scan_error
         if self.scan_hold_at is not None:
-            if now-self.scan_hold_at >= LIDAR_COVERAGE_RECOVERY_SEC:
-                return self.stop('LIDAR_COVERAGE_NOT_READY')
+            if not self.extended_coverage_hold and now-self.scan_hold_at >= LIDAR_COVERAGE_RECOVERY_SEC:
+                return self.stop(self.scan_hold_reason)
             stamp=view.get('scan_stamp_ns')
             if can_wait:
                 self.scan_recovery_frames=0
             if stamp is not None and (self.scan_recovery_stamp is None or stamp>self.scan_recovery_stamp):
                 self.scan_recovery_stamp=stamp
                 if not can_wait:self.scan_recovery_frames+=1
-            if gate_scan_hold or self.scan_recovery_frames<LIDAR_COVERAGE_RECOVERY_FRAMES:
-                self.reason='WAITING_FOR_LIDAR_COVERAGE';return (0.,0.)
+            # For moderate dips the scan callback verifies the three actual frames.
+            recovering=partial_hold if self.extended_coverage_hold else self.scan_recovery_frames<LIDAR_COVERAGE_RECOVERY_FRAMES
+            if gate_scan_hold or recovering:
+                self.reason=('WAITING_FOR_LIDAR_REFRESH' if self.scan_hold_reason=='LIDAR_STALE'
+                             else 'WAITING_FOR_LIDAR_COVERAGE')
+                return (0.,0.)
             self._clear_scan_hold()
         pose_valid = bool(pose) and all(math.isfinite(pose.get(k, math.nan)) for k in ('x_m', 'y_m', 'yaw_rad'))
         if not pose_valid:
@@ -312,11 +370,9 @@ class AutoMapper:
         distance = math.hypot(pose['x_m']-self.start_pose['x_m'],pose['y_m']-self.start_pose['y_m'])
         self.departed |= distance > self.cfg['return_radius_m']*2
         yaw_error = abs(math.atan2(math.sin(pose['yaw_rad']-self.start_pose['yaw_rad']),math.cos(pose['yaw_rad']-self.start_pose['yaw_rad'])))
-        planned_return = (self.cfg['exploration_mode'] == 'frontier'
-                          and self.cfg.get('frontier_controller') == 'nav2')
         if self.returning and self.near_start(pose):
             return self.stop('COVERAGE_COMPLETE')
-        if (not planned_return and self.stop_on_return and self.departed
+        if (self.cfg['exploration_mode'] == 'reactive' and self.stop_on_return and self.departed
                 and now-self.start_at >= self.cfg['min_return_sec']
                 and self.travel >= self.cfg['min_return_travel_m']
                 and distance <= self.cfg['return_radius_m'] and yaw_error <= .35):

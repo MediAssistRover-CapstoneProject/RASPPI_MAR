@@ -14,6 +14,28 @@ OVERLAY_DATA_TOPIC = 'mar.ai.overlay.v1'
 OVERLAY_MAX_AGE_SEC = 3.
 
 
+def overlay_joints(detection):
+    """Convert provider COCO17 keypoints to compact display-only triples."""
+    packed = detection.get('joints')
+    raw = detection.get('keypoints')
+    if isinstance(packed, list) and len(packed) <= 17:
+        entries = (point for point in packed if isinstance(point, list) and len(point) == 3)
+    elif isinstance(raw, dict) and len(raw) <= 17:
+        entries = ((i, x, y) for i, point in raw.items()
+                   if isinstance(point, (list, tuple)) and len(point) == 3
+                   for x, y, score in (point,) if type(score) in (int, float) and .55 <= score <= 1)
+    else:
+        return []
+    joints = {}
+    for index, x, y in entries:
+        if type(index) is str and index.isascii() and index.isdigit() and len(index) <= 2:
+            index = int(index)
+        if (type(index) is int and 0 <= index < 17
+                and all(type(n) in (int, float) and 0 <= n <= 1 for n in (x, y))):
+            joints[index] = [index, round(x, 3), round(y, 3)]
+    return [joints[index] for index in sorted(joints)]
+
+
 def overlay_value(value, now=None):
     """Bound optional display metadata; it never authorizes motion or an alert."""
     if not isinstance(value,dict) or value.get('status') not in ('OK','PAUSED','DEGRADED'):
@@ -44,8 +66,14 @@ def overlay_value(value, now=None):
         left,top=round(box[0],4),round(box[1],4)
         right,bottom=round(min(1.,box[0]+box[2]),4),round(min(1.,box[1]+box[3]),4)
         if right<=left or bottom<=top:continue
-        boxes.append(dict(track_id=track,bbox=[left,top,round(right-left,4),round(bottom-top,4)],
-                          confidence=round(confidence,3),state=detection['state']))
+        clean = dict(track_id=track,bbox=[left,top,round(right-left,4),round(bottom-top,4)],
+                     confidence=round(confidence,3),state=detection['state'])
+        if detection.get('subject') == 'DOLL':
+            clean['subject'] = 'DOLL'
+        joints = overlay_joints(detection)
+        if joints:
+            clean['joints'] = joints
+        boxes.append(clean)
     return dict(captured_at=stamp,width=width,height=height,status=value['status'],
                 detections=boxes if value['status']=='OK' else [])
 
@@ -60,7 +88,8 @@ def overlay_packet(value, session_id, sequence, now=None):
         encoded=json.dumps(packet,separators=(',',':'),allow_nan=False).encode()
         if len(encoded)<=1200:return encoded
         if not packet['detections']:raise ValueError('OVERLAY_TOO_LARGE')
-        packet['detections'].pop()
+        if packet['detections'][-1].pop('joints', None) is None:
+            packet['detections'].pop()
 
 
 def use_media_packages():

@@ -4,12 +4,13 @@ import copy
 from pathlib import Path
 
 from configure_mapping import ROOT, load, stopped_configuration, write_configuration
-from mediassist.gamepad import configuration
+from mediassist.gamepad import MAX_HOLD_SEC, configuration
 
 
-def configure(config, source, device_id=None, linear_sign=None, angular_sign=None, us100=None, forward=None, reverse=None, angular=None):
-    if source not in ('mqtt', 'gamepad'):
-        raise ValueError('source must be mqtt or gamepad')
+def configure(config, source, device_id=None, linear_sign=None, angular_sign=None, us100=None,
+              forward=None, reverse=None, angular=None, max_run_sec=None):
+    if source not in ('mqtt', 'gamepad', 'auto'):
+        raise ValueError('source must be mqtt, gamepad or auto')
     config = Path(config).resolve(strict=True)
     with stopped_configuration(config):
         cfg, hardware = load(config)
@@ -21,6 +22,8 @@ def configure(config, source, device_id=None, linear_sign=None, angular_sign=Non
                 pad[key] = value
         for key,value in (('forward_mps',forward),('reverse_mps',reverse),('angular_rps',angular)):
             if value is not None:pad[key]=value
+        if max_run_sec is not None:
+            pad['max_run_sec'] = max_run_sec
         configuration(cfg['mapping'])
         if (forward is not None and pad['forward_mps']>hardware['max_speed_mps'] or angular is not None and pad['angular_rps']>hardware['motion']['max_angular_speed_rps']):
             raise ValueError('Gamepad speed exceeds the existing hardware profile; no files changed')
@@ -42,7 +45,8 @@ def configure(config, source, device_id=None, linear_sign=None, angular_sign=Non
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=ROOT / 'pi/config/mqtt.worker.json')
-    parser.add_argument('--source', required=True, choices=('gamepad', 'mqtt'))
+    parser.add_argument('--source', required=True, choices=('gamepad', 'mqtt', 'auto'))
+    parser.add_argument('--max-run-sec', type=float, help=f'Per-hold limit, up to {MAX_HOLD_SEC:g} seconds')
     parser.add_argument('--device-id', type=int)
     parser.add_argument('--linear-sign', type=int, choices=(-1, 1))
     parser.add_argument('--angular-sign', type=int, choices=(-1, 1))
@@ -51,7 +55,8 @@ def main():
     parser.add_argument('--reverse',type=float,help='Reverse m/s, .02..10')
     parser.add_argument('--angular',type=float,help='Yaw rad/s, .10..50')
     args = parser.parse_args()
-    configure(args.config, args.source, args.device_id, args.linear_sign, args.angular_sign, args.us100, args.forward, args.reverse, args.angular)
+    configure(args.config, args.source, args.device_id, args.linear_sign, args.angular_sign,
+              args.us100, args.forward, args.reverse, args.angular, args.max_run_sec)
 
 
 if __name__ == '__main__':

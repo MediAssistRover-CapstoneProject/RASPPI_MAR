@@ -174,6 +174,8 @@ class ManualDrive:
             snapshot=adapter.telemetry()
             sample=snapshot.get('odom_speed',{})
             allowed=sample.get('age_sec',99)<=.5;reason='ODOM_NOT_READY'
+            if snapshot.get('localization',{}).get('reason')=='POSE_RESEED_REQUIRED':
+                allowed=False;reason='POSE_RESEED_REQUIRED'
             gate=snapshot.get('gate',{}).get('value')
             if isinstance(gate,str):
                 try:gate=json.loads(gate)
@@ -238,12 +240,12 @@ def attach_gamepad(manager, mapping, callback=None):
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import Joy
     from std_msgs.msg import String
-    from .gamepad import GamepadInput, configuration
+    from .gamepad import MAX_HOLD_SEC, GamepadInput, configuration
 
     options = dict(configuration(mapping))
     if mapping.get('control_source') == 'auto' and options['max_run_sec'] == 0:
         # An RF receiver can repeat a held report even after the radio link drops.
-        options['max_run_sec'] = 5.
+        options['max_run_sec'] = MAX_HOLD_SEC
     manager.gamepad = GamepadInput(options)
     manager.gamepad_status = manager.adapter.node.create_publisher(
         String, '/mediassist/gamepad/status', 1)

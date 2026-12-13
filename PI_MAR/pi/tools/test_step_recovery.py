@@ -115,5 +115,18 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(StepError,'CANCEL_SETTLEMENT_LOCAL_STATE_CHANGED'):
             self.store.settle_cancelled_move(candidate,receipt)
 
+    def test_new_cancel_deadline_rechecks_a_negative_ack_once(self):
+        command=dict(commandId='cancel-1',commandType='CANCEL_STEP',expiresAt='2026-12-07T12:30:00Z')
+        rejected=self.store.emit('COMMAND_ACK',{'accepted':False},self.step,'cancel-1')
+        self.store.remember_command(command,rejected)
+        self.assertEqual(self.store.cached_command(command,recheck_cancel=True),rejected['messageId'])
+        renewed={**command,'expiresAt':'2026-12-07T12:31:00Z'}
+        self.assertIsNone(self.store.cached_command(renewed,recheck_cancel=True))
+        confirmed=self.store.emit('COMMAND_ACK',{'accepted':True},self.step,'cancel-1')
+        self.store.remember_command(renewed,confirmed)
+        self.assertEqual(self.store.cached_command({**renewed,'expiresAt':'2026-12-07T12:32:00Z'},
+                                                  recheck_cancel=True),confirmed['messageId'])
+        self.assertEqual([r['messageId'] for r in self.store.pending()],[confirmed['messageId']])
+
 
 if __name__=='__main__':unittest.main()
