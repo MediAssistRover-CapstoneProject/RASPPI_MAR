@@ -157,6 +157,7 @@ class BootstrapTests(unittest.TestCase):
         guard.node=Mock();guard.node.get_clock.return_value.now.return_value.to_msg.return_value=N(sec=10,nanosec=0)
         guard.pending={};guard.global_reset=Mock();guard.call=Mock(return_value=False)
         guard.authorization_error=None
+        guard.search=None;guard.request_at=None;guard.verification_sec=None;guard.auto_seed=None
         return guard
     def modules(self):
         class Pose:

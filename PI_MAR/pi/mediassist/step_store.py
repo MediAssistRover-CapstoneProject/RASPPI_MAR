@@ -183,6 +183,26 @@ class StepStore:
                               (job_id, step_id)).fetchone()
         return (json.loads(row[0]), row[1], json.loads(row[2]) if row[2] else {}) if row else None
 
+    def interrupted_visit(self, step):
+        # MQTT does not carry BE's resumedFromJobStepId. Check for an
+        # interrupted observation since the last MOVE, then the last visit
+        # of this workflow node in the same job.
+        rows = self.db.execute('SELECT body,status FROM worker_steps WHERE job_id=? AND step_id<>? ORDER BY rowid DESC',
+                               (step['jobId'], step['jobStepId']))
+        since_move = True
+        for raw, status in rows:
+            prior = json.loads(raw)
+            if since_move and prior.get('params', {}).get('sensing_type') == 'PATROL_FALL' and status == 'CANCELLED':
+                return True
+            if prior.get('stepType') == 'MOVE':
+                if step['visitNo'] == 1:
+                    return status == 'CANCELLED'
+                since_move = False
+            if prior.get('stepId') == step['stepId']:
+                return status != 'SUCCEEDED' or prior.get('visitNo') != step['visitNo'] - 1
+        # An old receipt may have been pruned or a cancel overtook its command.
+        return step['visitNo'] > 1
+
     def set_running(self, step):
         with self.db:
             self.db.execute("UPDATE worker_steps SET status='RUNNING' WHERE operation=?", (step["operationKey"],))

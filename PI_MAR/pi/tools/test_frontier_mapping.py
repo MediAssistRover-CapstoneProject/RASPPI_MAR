@@ -36,6 +36,30 @@ POSE=dict(x_m=2.05,y_m=2.55,yaw_rad=0.)
 
 
 class FrontierTests(unittest.TestCase):
+    def test_distance_fields_match_exhaustive_search_with_and_without_border(self):
+        import random
+        rng=random.Random(103)
+        for w,h in ((1,8),(5,1),(2,3),(13,10),(22,24)):
+            for p in (0.,.02,.23,1.):
+                cells=bytes(rng.random()<p for _ in range(w*h))
+                for border in (False,True):
+                    obstacles=[(i%w,i//w) for i,c in enumerate(cells)
+                               if c or (border and (i%w in (0,w-1) or i//w in (0,h-1)))]
+                    expected=[min(((i%w-x)**2+(i//w-y)**2 for x,y in obstacles),default=(w+h+1)**2)
+                              for i in range(w*h)]
+                    self.assertEqual(squared_distances(cells,w,h,border),expected)
+
+    def test_frontier_gain_excludes_hidden_contacts(self):
+        from mediassist.frontier_mapping import _visible_gain
+        cells=bytearray(100)
+        cells[5*10+8]=1
+        def gain():
+            sight=dict(width=10,height=10,cell=1.,origin=(0.,0.,0.),safe=bytes(v==0 for v in cells))
+            return _visible_gain(sight,cells,51,[57,57])
+        self.assertEqual(gain(),1)
+        cells[54]=2
+        self.assertEqual(gain(),0)
+
     def test_deferred_frontier_skips_whole_edge_until_another_cluster_is_available(self):
         cfg = profile()
         cfg.update(frontier_controller='nav2', visit_known_space=False)
@@ -377,6 +401,51 @@ class FrontierTests(unittest.TestCase):
 
 
 class AsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_arrival_preview_is_one_shot_and_never_replays_after_failure_or_map_change(self):
+        cfg=profile()
+        cfg.update(frontier_controller='nav2', visit_known_space=True)
+        snapshot=room()
+        target={**POSE,'x_m':POSE['x_m']+.05}
+        for case in ('fresh','failed','map','drift','yaw','expired','deferred','same','run','passage'):
+            with self.subTest(case=case):
+                worker=FrontierWorker(cfg)
+                worker.poll(snapshot,POSE,1,1.,fixtures.RUN,10.,1.,active_goal=target)
+                await worker.task
+                candidate,_=worker.poll(snapshot,POSE,1,1.2,fixtures.RUN,10.2,1.,active_goal=target)
+                if case=='passage':candidate['passage']=object()
+                worker.exclude_goal(candidate['goal'] if case=='same' else target,1.21,
+                                    radius=.12,ttl=5.,arrived=case!='failed')
+                if case=='deferred':worker.defer_cluster(candidate['goal'],1.22)
+                pose=dict(POSE)
+                if case=='drift':pose['y_m']+=.20
+                if case=='yaw':pose['yaw_rad']+=.30
+                result,err=worker.poll(room(True) if case=='map' else snapshot,pose,2,
+                                       2.1 if case=='expired' else 1.3,'other' if case=='run' else fixtures.RUN,10.3,1.)
+                self.assertIsNone(err)
+                if case=='fresh':
+                    self.assertEqual(result['goal'],candidate['goal'])
+                    self.assertTrue(result['handoff'])
+                else:self.assertIsNone(result)
+                self.assertIsNone(worker.handoff)
+                self.assertIsNone(worker.tracker.result)
+                self.assertFalse(worker.tracker.complete)
+                await worker.task
+
+    async def test_preview_refresh_only_accelerates_close_to_active_goal(self):
+        cfg=profile();cfg.update(frontier_controller='nav2', visit_known_space=True)
+        worker=FrontierWorker(cfg)
+        snapshot=room()
+        worker.poll(snapshot,POSE,1,1.,fixtures.RUN,10.,1.)
+        await worker.task
+        worker.poll(snapshot,POSE,2,1.5,fixtures.RUN,10.5,1.,active_goal={**POSE,'x_m':1.})
+        self.assertIsNone(worker.task)
+        worker.poll(snapshot,POSE,3,1.6,fixtures.RUN,10.6,1.,active_goal={**POSE,'x_m':2.1})
+        pending=worker.task
+        self.assertIsNotNone(pending)
+        worker.poll(snapshot,POSE,4,1.8,fixtures.RUN,10.8,1.,active_goal={**POSE,'x_m':2.1})
+        self.assertIs(worker.task,pending)
+        await pending
+
     async def test_cluster_cooldown_rejects_pending_plan_survives_timeout_and_expires(self):
         cfg = profile()
         cfg.update(frontier_controller='nav2', visit_known_space=False)

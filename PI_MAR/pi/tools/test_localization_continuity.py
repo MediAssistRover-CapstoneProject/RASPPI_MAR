@@ -156,6 +156,7 @@ class ContinuityTests(unittest.TestCase):
             g=object.__new__(LocalizationNode);g.cfg={**cfg(),'status_file':str(Path(tmp)/'status.json')}
             g.hw={'ros':{'map_frame':'map'}};g.gate=self.locked();g.initialized=True;g.ever_ready=True;g.boot_at=0.
             g.session_context={'session_id':'session'};g.initialization_revision=1;g.authorization_error=None
+            g.search=None;g.auto_seed=None;g.request_at=0.;g.verification_sec=None
             descriptor={'initialization':{'revision':1}}
             g.session_poller=N(current=Mock(side_effect=[(None,'NAVIGATION_SESSION_UNREACHABLE'),(descriptor,None)]))
             g.poll_services=Mock();g.bootstrap=Mock();g.ros_now=lambda:10.;g.error='LOCALIZED';g.last_reason=None

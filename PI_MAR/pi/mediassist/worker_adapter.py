@@ -188,6 +188,11 @@ class WorkerAdapter(RosAdapter):
             return {"completed":True,"wake_reason":"DURATION",
                     "elapsed_sec":time.monotonic()-started,"event":None}
         if kind == "MOVE":
+            if (p.get('mode') == 'PATROL'
+                    and self.localization_required and self.worker.get('navigation_session')
+                    and self.path_budget_store.interrupted_visit(step)):
+                from .patrol_resume import verify_resume
+                await verify_resume(self, step)
             return await self.execute(kind,p,meta)
         if kind == "CONTROL_HARDWARE":
             from .step_contract import hardware_authorization_mode

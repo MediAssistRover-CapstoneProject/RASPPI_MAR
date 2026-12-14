@@ -10,9 +10,9 @@ from .store import utcnow
 from .adapters import validate_remote_result
 from .cargo_recovery import CargoRecovery
 
-# The controller still targets 6--8 cm and pre-turn arrival requires <=10 cm.
-# One 2.5 cm map cell of post-turn correction must not negate a completed Spin.
-POST_ALIGNMENT_POSITION_TOLERANCE_M=.125
+# A successful Nav2 action is followed by a measurement on the current map.
+POST_ALIGNMENT_POSITION_TOLERANCE_M=.10
+FINAL_YAW_TOLERANCE_RAD=.10
 PLANNER_NO_ROUTE_TOPIC = '/mediassist/navigation/planner_no_route'
 POSE_RESEED_REQUIRED = 'POSE_RESEED_REQUIRED'
 
@@ -76,9 +76,14 @@ class RosAdapter(CargoRecovery):
         self.planner_request = None
         self.node.create_subscription(PoseStamped, PLANNER_NO_ROUTE_TOPIC, self._planner_no_route, 10)
         self.local_alignment_costmap = None
+        self.resume_global_costmap = None
+        self.patrol_pause = None
         geometry=getattr(self,'worker',{}).get('navigation_runtime',{}).get('geometry',{})
-        if geometry.get('profile')=='cargo':
+        if geometry.get('profile')=='cargo' or getattr(self,'localization_required',False):
             self.node.create_subscription(Costmap, '/local_costmap/costmap_raw', self._cache_local_alignment_costmap, 1)
+        if getattr(self,'localization_required',False):
+            self.node.create_subscription(Costmap, '/global_costmap/costmap_raw',
+                                          lambda msg: setattr(self, 'resume_global_costmap', msg), 1)
         self.samples, self.goal, self.lease_speed, self.goal_feedback = {}, None, None, None
         from .battery import BatteryEstimator
         self.battery = BatteryEstimator(config.get('battery'))
@@ -173,8 +178,14 @@ class RosAdapter(CargoRecovery):
         pursuit=runtime.get('controller')=='REGULATED_PURSUIT'
         holonomic=(runtime.get('controller')=='HOLONOMIC_DWB'
                    and self.cfg['motion'].get('allow_strafe') is True)
+        if holonomic:
+            motion=self.cfg['motion']
+            reverse_cap=min(motion.get('max_reverse_speed_mps',0.),
+                            (motion.get('lidar_braking') or {}).get('max_reverse_mps',.10))
         (x,y,z),fresh=self.navigation_velocity();msg=Twist()
         requested_input=(x,y,z)
+        limit=min(self.cfg['motion']['max_angular_speed_rps'],
+                  getattr(self,'move_angular_cap',math.inf))
         if fresh:
             if not holonomic or rotation_only:y=0.
             if holonomic and rotation_only:x=0.
@@ -197,10 +208,9 @@ class RosAdapter(CargoRecovery):
                 elif not holonomic:x=max(x,-self.cfg['motion'].get('max_reverse_speed_mps',0.))
             if self.cfg['motion'].get('allow_strafe') is not True:y=0.
             scale=min(1.,min(speed,self.cfg['max_speed_mps'])/max(math.hypot(x,y),1e-9))
-            limit=self.cfg['motion']['max_angular_speed_rps']
             if holonomic:
                 scale=min(scale,limit/max(abs(z),1e-9))
-                if x<0.:scale=min(scale,self.cfg['motion'].get('max_reverse_speed_mps',0.)/(-x))
+                if x<0.:scale=min(scale,reverse_cap/(-x))
             elif pursuit and abs(x)>.01 and not rotation_only:
                 scale=min(scale,limit/max(abs(z),1e-9))
             msg.linear.x=x*scale;msg.linear.y=y*scale
@@ -252,13 +262,14 @@ class RosAdapter(CargoRecovery):
             if msg.linear.x<0. and not reverse_allowed:msg.linear.x=0.
             ceiling=max(0.,min(speed,self.cfg['max_speed_mps']))
             scale=min(1.,ceiling/max(math.hypot(msg.linear.x,msg.linear.y),1e-9),
-                      self.cfg['motion']['max_angular_speed_rps']/max(abs(msg.angular.z),1e-9))
+                      limit/max(abs(msg.angular.z),1e-9))
             if msg.linear.x<0.:
-                scale=min(scale,self.cfg['motion'].get('max_reverse_speed_mps',0.)/(-msg.linear.x))
+                scale=min(scale,reverse_cap/(-msg.linear.x))
             msg.linear.x*=scale;msg.linear.y*=scale;msg.angular.z*=scale
         else:
             lower=0. if runtime.get('forward_only',False) else -speed
             msg.linear.x=max(lower,min(msg.linear.x,speed))
+            msg.angular.z=max(-limit,min(msg.angular.z,limit))
         if (not rotation_only and not getattr(self,'native_turn_checked',False)
                 and runtime.get('geometry',{}).get('profile')=='cargo'
                 and math.hypot(msg.linear.x,msg.linear.y)<=.01 and msg.angular.z):
@@ -415,6 +426,14 @@ class RosAdapter(CargoRecovery):
                     'reason':str(status.get('reason','LOCALIZATION_STATUS_MISSING'))[:100] if valid else 'NAVIGATION_SESSION_EXPIRED_OR_CHANGED',
                     'session_id':context['session_id'],'map_id':self.cfg['map_id'],'map_asset_hash':self.cfg['map_asset_sha256'],
                     'initialization_revision':status.get('initialization_revision',0),'age_sec':localization['age_sec'] if localization else 999.}
+                if valid and self.worker.get('localization',{}).get('publish_metrics') is True:
+                    data['localization']['scan_bootstrap']=self.worker['localization'].get('scan_bootstrap') is True
+                    metrics=status.get('metrics',{})
+                    if isinstance(metrics,dict):
+                        for name in ('scan_match','xy_std_m','yaw_std_rad','verification_sec'):
+                            v=status.get(name) if name=='verification_sec' else metrics.get(name)
+                            if type(v) in (float,int) and math.isfinite(v) and v>=0:
+                                data['localization'][name]=round(v,4)
                 if valid and data['map_pose']['fresh']:
                     data['map_pose']['value'].update(navigation_session_id=context['session_id'],initialization_revision=status.get('initialization_revision',0))
                 else:data['map_pose']={'value':None,'fresh':False,'age_sec':None}
@@ -422,7 +441,10 @@ class RosAdapter(CargoRecovery):
                     quality=data['localization']
                     verified=False
                     if (type(quality['initialization_revision']) is int
-                            and quality['initialization_revision']>reseed_revision and status.get('mode')=='seed'
+                            and quality['initialization_revision']>reseed_revision
+                            and (status.get('mode')=='seed' or (status.get('mode')=='global'
+                            and status.get('scan_verified') is True
+                            and self.worker.get('localization',{}).get('scan_bootstrap') is True))
                             and quality['reason']=='LOCALIZED' and data['map_pose']['fresh']):
                         with self.lock:
                             if (self.pose_reseed_revision==reseed_revision
@@ -463,6 +485,9 @@ class RosAdapter(CargoRecovery):
                 raise StepError("ROS_CONTEXT_UNAVAILABLE")
             return False
         enabled = enabled and getattr(self, 'fall_motion_hold', None) is None
+        if enabled:
+            # A manual or foreground drive can legitimately change the pose.
+            self.patrol_pause = None
         payload={"enabled": enabled, "max_speed_mps": speed if enabled else 0.0}
         if enabled and mapping_escape_velocity is not None:
             payload["mapping_escape_velocity"]=mapping_escape_velocity
@@ -992,7 +1017,9 @@ class RosAdapter(CargoRecovery):
             self.require_navigation_reseed_if_jumped(state,'LOCALIZATION_LOST_AT_GOAL')
             ready=self._navigation_context(allow_localization_pause=True,state=state)
             sample=state.get('map_pose',{})
-            pose_ready=ready and sample.get('fresh') is True
+            pose_ready=(ready and sample.get('fresh') is True and
+                        (not getattr(self,'localization_required',False)
+                         or self._localization_recovery_ready(ready,state)))
             if pose_ready:
                 p=sample['value']
                 position_only=getattr(self,'worker',{}).get('navigation_runtime',{}).get('arrival_mode')=='POSITION_ONLY'
@@ -1003,7 +1030,7 @@ class RosAdapter(CargoRecovery):
                     # correction immediately after Nav2 reports success.
                     error=math.hypot(p['x_m']-target['x_m'],p['y_m']-target['y_m'])
                     tolerance=.08 if position_only else .10
-                    if error>tolerance:
+                    if error>tolerance+1e-9:
                         self.node.get_logger().warning('ARRIVAL_POSITION_OUTSIDE_TOLERANCE '+json.dumps(
                             dict(endpoint_id=endpoint_id,position_error_m=error,position_tolerance_m=tolerance,
                                  actual_pose=p,target_pose=target),separators=(',',':')))
@@ -1014,45 +1041,47 @@ class RosAdapter(CargoRecovery):
         raise StepError('ARRIVAL_POSE_NOT_STABLE' if pose_ready else 'LOCALIZATION_LOST_AT_GOAL')
 
     def _verify_endpoint_arrival(self,endpoint_id,heading_completed=False):
-        current=self.telemetry().get('map_pose',{})
+        state=self.telemetry()
+        current=state.get('map_pose',{})
         if not current.get('fresh'):raise StepError('LOCALIZATION_LOST_AT_GOAL')
+        if getattr(self,'localization_required',False):
+            ready=self._navigation_context(allow_localization_pause=True,state=state)
+            if not self._localization_recovery_ready(ready,state):
+                raise StepError('LOCALIZATION_LOST_AT_GOAL')
         actual=current['value'];target=self.cfg['endpoints'][endpoint_id]
         error=math.hypot(actual['x_m']-target['x_m'],actual['y_m']-target['y_m'])
         mode=getattr(self,'worker',{}).get('navigation_runtime',{}).get('arrival_mode')
         yaw=abs(math.atan2(math.sin(actual['yaw_rad']-target['yaw_rad']),math.cos(actual['yaw_rad']-target['yaw_rad'])))
-        # A successful final Spin already completed the requested turn. AMCL can
-        # revise map yaw after the wheels stop; do not fail a whole route or send
-        # another turn just because this second measurement differs by > .10 rad.
-        # Nav2 already succeeded, the stable pre-turn pose was within 10 cm,
-        # and at most one collision-checked Spin completed (or was unnecessary).
-        # Allow one map cell of XY correction after that turn, not a new goal.
+        require_yaw=heading_completed or mode!='POSITION_ONLY'
+        if not math.isfinite(error) or not math.isfinite(yaw):
+            raise StepError('LOCALIZATION_LOST_AT_GOAL')
         position_tolerance=POST_ALIGNMENT_POSITION_TOLERANCE_M if heading_completed else .08
         diagnostic={'endpoint_id':endpoint_id,'position_error_m':error,
             'position_tolerance_m':position_tolerance,'measured_yaw_error_rad':yaw,
             'heading_completion':'ALIGNED_OR_SPIN_SUCCEEDED' if heading_completed else 'LIVE_POSE',
             'actual_pose':actual}
-        if error>position_tolerance or (mode!='POSITION_ONLY' and not heading_completed and yaw>.10):
-            self.node.get_logger().warning('FINAL_ARRIVAL_REJECTED '+json.dumps(diagnostic,separators=(',',':')))
+        if error>position_tolerance+1e-9 or (require_yaw and yaw>FINAL_YAW_TOLERANCE_RAD+1e-9):
+            if getattr(self,'node',None) is not None:
+                self.node.get_logger().warning('FINAL_ARRIVAL_REJECTED '+json.dumps(diagnostic,separators=(',',':')))
             raise StepError('ENDPOINT_FINAL_POSE_NOT_CONFIRMED')
         if getattr(self,'node',None) is not None:
             self.node.get_logger().info('FINAL_ARRIVAL '+json.dumps(diagnostic,separators=(',',':')))
-        # The existing wire contract bounds this optional field to .15 rad.
-        # Always preserve the real measured yaw in verified_pose, even when the
-        # diagnostic error is outside that bounded field.
-        return actual,error,None if mode=='POSITION_ONLY' or (heading_completed and yaw>.15) else yaw
+        return actual,error,yaw if require_yaw else None
 
     async def _settle_final_pose(self,endpoint_id):
-        # Usually returns immediately. Only a post-turn XY correction outside
-        # tolerance gets a short stopped observation window, never another goal.
-        target=self.cfg['endpoints'][endpoint_id];deadline=time.monotonic()+.5
+        # The common case needs no extra delay. Let late AMCL corrections
+        # settle briefly at zero velocity before considering a fine adjustment.
+        target=self.cfg['endpoints'][endpoint_id];deadline=time.monotonic()+.3
         while True:
             pose=self.telemetry().get('map_pose',{})
             if not pose.get('fresh'):return
             p=pose['value']
-            if math.hypot(p['x_m']-target['x_m'],p['y_m']-target['y_m'])<=POST_ALIGNMENT_POSITION_TOLERANCE_M or time.monotonic()>=deadline:return
+            yaw=p['yaw_rad']-target['yaw_rad']
+            if (math.hypot(p['x_m']-target['x_m'],p['y_m']-target['y_m'])<=POST_ALIGNMENT_POSITION_TOLERANCE_M+1e-9
+                    and abs(math.atan2(math.sin(yaw),math.cos(yaw)))<=FINAL_YAW_TOLERANCE_RAD) or time.monotonic()>=deadline:return
             self.lease_message(False);await asyncio.sleep(.05)
 
-    async def _finish_heading(self,p,endpoint_id):
+    async def _finish_heading(self,p,endpoint_id,*,fine=False):
         """Run one collision-checked Spin attempt after reaching the endpoint."""
         from nav2_msgs.action import Spin
         await self.wait_fall_motion_hold()
@@ -1060,21 +1089,23 @@ class RosAdapter(CargoRecovery):
         current=self.telemetry().get('map_pose',{})
         if not current.get('fresh'):raise StepError('LOCALIZATION_LOST_AT_GOAL')
         actual=current['value']
-        if math.hypot(actual['x_m']-target['x_m'],actual['y_m']-target['y_m'])>.10:
+        if math.hypot(actual['x_m']-target['x_m'],actual['y_m']-target['y_m'])>.10+1e-9:
             raise StepError('ENDPOINT_POSITION_NOT_CONFIRMED')
         delta=math.atan2(math.sin(target['yaw_rad']-actual['yaw_rad']),math.cos(target['yaw_rad']-actual['yaw_rad']))
         if abs(delta)<=.10:return False
+        if fine and abs(delta)>.35:raise StepError('ENDPOINT_FINAL_POSE_NOT_CONFIRMED')
         await self._wait_navigation_server(self.spin,'FINAL_ALIGNMENT_UNAVAILABLE')
         shortest = delta
-        cargo=getattr(self,'worker',{}).get('navigation_runtime',{}).get('geometry',{}).get('profile')=='cargo'
+        cargo=self._checked_alignment_profile()
         grid=None
         if cargo:
             from .cargo_recovery import turn_options
-            candidates=turn_options(actual['yaw_rad'],target['yaw_rad'])
+            candidates=(delta,) if fine else turn_options(actual['yaw_rad'],target['yaw_rad'])
             preferred=getattr(self,'cargo_final_turn_sign',None)
             if preferred is not None:
                 candidates=sorted(candidates,key=lambda candidate:candidate*preferred<0)
             grid=self._local_alignment_grid()
+            if fine and grid is None:raise StepError('FINAL_ALIGNMENT_BLOCKED')
             for candidate in candidates:
                 if self._cargo_alignment_clear(actual,0.,target['yaw_rad'],0.,candidate,grid):
                     delta=candidate
@@ -1279,6 +1310,7 @@ class RosAdapter(CargoRecovery):
                     heading_completed=True
                     await self._wait_stationary()
                     await self._settle_final_pose(endpoint_id)
+                    await self._refine_endpoint_pose(p,endpoint_id)
             actual,position_error,yaw_error=self._verify_endpoint_arrival(endpoint_id,heading_completed=heading_completed)
             feedback, pose = self.goal_feedback, None
             if feedback is not None:
@@ -1313,6 +1345,7 @@ class RosAdapter(CargoRecovery):
         self.navigation_guidance_tracking = False
         self.cargo_escape_attempts=0
         self.cargo_arrival_reposition_used=False
+        self.endpoint_fine_turn_used=False
         self.localization_recovery_attempts=0
         self.localization_progress_anchor=None
         self.navigation_localization_wait=None
@@ -1328,10 +1361,14 @@ class RosAdapter(CargoRecovery):
         from .path_search import PathSearchBudget, policy
         search=policy(p.get('path_search'))
         self.path_search_budget=PathSearchBudget(search,getattr(self,'path_budget_store',None)) if search else None
+        self.move_angular_cap=min(p.get('max_angular_speed_rps',.8),
+                                  self.cfg['navigation'].get('max_angular_speed_rps',.8))
         try:
             return await select_and_move(p, self.cfg,
                 lambda eid: self._plan_with_cargo_recovery(p, eid, meta), lambda eid: self._move_with_path_recovery(p, eid, meta), report)
-        finally:self.path_search_budget=None
+        finally:
+            self.path_search_budget=None
+            self.move_angular_cap=math.inf
 
     def health(self, data=None):
         if data is None: data = self.telemetry()

@@ -81,8 +81,8 @@ class DepthFrames:
         self.subscriptions.clear()
 
 
-def measure_person(pair, keypoints, config, diagnostics=None):
-    import cv2
+def registered_depth(pair, config, diagnostics=None):
+    """Validate registration once for all tracks in this exposure."""
     import numpy as np
 
     def unavailable(reason, **metrics):
@@ -101,6 +101,22 @@ def measure_person(pair, keypoints, config, diagnostics=None):
                                            or not np.allclose(distortion, depth_distortion, atol=1e-6))):
         return unavailable('DEPTH_INTRINSICS_MISMATCH')
     values = depth_image(depth, rgb, rgb.header.frame_id)
+    return values, matrix, distortion, skew_ns
+
+
+def measure_person(pair, keypoints, config, diagnostics=None, *, registered=None):
+    import cv2
+    import numpy as np
+
+    def unavailable(reason, **metrics):
+        if diagnostics is not None:diagnostics.update(reason=reason, **metrics)
+        return None
+    if registered is None:
+        registered = registered_depth(pair, config, diagnostics)
+    if registered is None:
+        return None
+    rgb = pair[0]
+    values, matrix, distortion, skew_ns = registered
     if not isinstance(keypoints, list) or len(keypoints)!=2:return unavailable('DEPTH_KEYPOINT_INVALID')
     camera_points = []
     used_pixels = []
@@ -133,7 +149,8 @@ def measure_person(pair, keypoints, config, diagnostics=None):
 
 
 def project_person(measurement, transform, floor_z, *, end_on=False, max_height=.30,
-                   diagnostics=None, hip_midpoint=False, allow_below_floor_estimate=False, limb_roles=None):
+                   diagnostics=None, hip_midpoint=False, allow_below_floor_estimate=False, limb_roles=None,
+                   ken=False):
     def unavailable(reason):
         if diagnostics is not None:diagnostics['reason']=reason
         return None
@@ -144,6 +161,13 @@ def project_person(measurement, transform, floor_z, *, end_on=False, max_height=
     if span > (1.2 if end_on else .85) or abs(camera_points[0][2] - camera_points[1][2]) > (1.2 if end_on else .65):
         return unavailable('DEPTH_BODY_SPAN_INVALID')
     heights = (hip[2] - floor_z, support[2] - floor_z)
+    if ken:
+        # Ken is 30 cm tall. Reject mixed foreground / background anchors.
+        distance = math.dist(*camera_points)
+        if not .008 <= distance <= .34:
+            return unavailable('DEPTH_BODY_SPAN_INVALID')
+        if max(heights) > .35:
+            return unavailable('PERSON_NOT_NEAR_FLOOR')
     below_floor = min(heights) < -.15
     if below_floor:
         if diagnostics is not None:
@@ -164,6 +188,12 @@ def project_person(measurement, transform, floor_z, *, end_on=False, max_height=
             low, high = .11, .42
         elif limb_roles == ['knee', 'ankle']:
             low, high = .18, .65
+        if ken:
+            low, high = (.025, .16) if limb_roles in (
+                ['shoulder','head'], ['shoulder','elbow'], ['knee','ankle']) else (.04, .26)
+            max_height = min(max_height, .12)
+            if min(heights) < -.06 or abs(heights[0]-heights[1]) > .085:
+                return unavailable('PERSON_NOT_NEAR_FLOOR')
         if not low <= span <= high:return unavailable('DEPTH_BODY_SPAN_INVALID')
         if abs(heights[0]-heights[1]) > .18 or max(heights) > max_height:
             return unavailable('PERSON_NOT_NEAR_FLOOR')

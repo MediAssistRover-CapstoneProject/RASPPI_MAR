@@ -71,6 +71,7 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
             result=await player.speak(params)
         self.assertEqual(calls[0][1],b'--help; $(reboot)')
         self.assertNotIn(params['data']['text'],calls[0][0])
+        self.assertEqual(calls[0][0][calls[0][0].index('-s')+1],'195')
         self.assertEqual(calls[1][0][0],'/usr/bin/aplay')
         validate_result({'stepType':'INTERACT','params':params},result)
         self.assertFalse(result['values']['audible_verified'])
@@ -274,6 +275,37 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_idle_wait_never_queries_be_and_rearms_after_a_conversation(self):
         await self.check_rearm(robot_available=True)
 
+    async def test_patrol_idle_transition_refreshes_but_still_waits_for_be(self):
+        runtime,state=self.runtime()
+        state['status']='BUSY'
+        def check(sid):
+            self.assertEqual(sid,'chat')
+            state['status']='IDLE'
+            return dict(state='WAITING_FOR_STOP',conversationReady=runtime.be_client.availability.call_count==3)
+        runtime.be_client=N(availability=Mock(side_effect=check))
+        self.assertTrue(await asyncio.wait_for(runtime.await_conversation_ready('chat'),.9))
+        self.assertEqual(runtime.be_client.availability.call_count,3)
+
+    async def test_patrol_busy_without_local_stop_cannot_admit_or_burst_poll(self):
+        runtime,state=self.runtime()
+        state['status']='BUSY'
+        runtime.be_client=N(availability=Mock(return_value=dict(state='WAITING_FOR_STOP',conversationReady=True)))
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(runtime.await_conversation_ready('chat'),.4)
+        self.assertEqual(runtime.be_client.availability.call_count,1)
+
+    async def test_new_session_bypasses_patrol_cache_but_same_id_is_throttled(self):
+        runtime,_=self.runtime()
+        runtime.be_client=N(availability=Mock(side_effect=[
+            dict(wakeAllowed=True,conversationReady=False,patrolJobId='p'),
+            dict(wakeAllowed=True,conversationReady=True), OSError()]))
+        await runtime.refresh_availability()
+        self.assertTrue((await runtime.refresh_availability('chat'))['conversationReady'])
+        self.assertTrue((await runtime.refresh_availability('chat'))['conversationReady'])
+        self.assertEqual(await runtime.refresh_availability('new'),{})
+        self.assertEqual(await runtime.refresh_availability('new'),{})
+        self.assertEqual(runtime.be_client.availability.call_count,3)
+
     async def test_server_side_workflow_blocks_chat_even_in_a_gap_between_pi_steps(self):
         await self.check_rearm(robot_available=False)
 
@@ -282,6 +314,7 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
         woke=asyncio.Event();rearmed=asyncio.Event();count=0
         async def wake(worker,ai,**options):
             nonlocal count
+            self.assertIs(options['sos'],False)
             count+=1
             if count==1:await woke.wait()
             else:rearmed.set();await asyncio.Future()
@@ -328,8 +361,10 @@ class ManagedVoiceTests(unittest.IsolatedAsyncioTestCase):
         from mediassist.voice_keyword import VoiceTrigger
         runtime,_=self.runtime();runtime.worker['speech']={}
         sent=asyncio.Event();runtime.options['idle_settle_sec']=0
+        runtime.options['sos_wake_enabled']=True
         runtime.worker['navigation_session']={'session_id':'same'}
         async def wake_once(*args,**kwargs):
+            self.assertIs(kwargs['sos'],True)
             if sent.is_set():await asyncio.Future()
             return VoiceTrigger.SOS
         async def submit():
@@ -691,6 +726,63 @@ class VoiceNavigationConfirmationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class VoiceSosTests(unittest.IsolatedAsyncioTestCase):
+    def test_filter_preserves_quiet_audio_and_suppresses_a_steady_motor_tone(self):
+        from mediassist.voice_wake import PatrolNoiseFilter
+        try:noise=PatrolNoiseFilter()
+        except ImportError:self.skipTest('NumPy optional on development machines')
+        np=noise.np
+        for _ in range(40):self.assertEqual(noise.process(bytes(960)),bytes(960))
+        t=np.arange(480*40)/16000
+        tone=(np.sin(2*np.pi*148*t)*550).astype('<i2').reshape(40,480)
+        for frame in tone:out=noise.process(frame.tobytes())
+        self.assertLess(np.std(np.frombuffer(out,dtype='<i2')),np.std(tone[-1])*.3)
+        noise.clear()
+        self.assertEqual(noise.process(tone[0].tobytes()),tone[0].tobytes())
+
+    def test_low_scoring_ma_is_counted_without_logging_the_transcript(self):
+        from mediassist.voice_keyword import VietnameseWake
+        rec=Mock();rec.AcceptWaveform.return_value=True
+        wake=VietnameseWake.__new__(VietnameseWake)
+        from mediassist.voice_keyword import VoiceTrigger
+        wake.rec=rec;wake.triggers={'mờ a':VoiceTrigger.CHAT}
+        for c1,c2,reason in [(.79,.99,'LOW_FIRST_WORD'),(.98,.59,'LOW_SECOND_WORD')]:
+            rec.Result.return_value=json.dumps(dict(text='mờ a',result=[
+                dict(word='mờ',conf=c1),dict(word='a',conf=c2)]))
+            self.assertIsNone(wake.detect(b''))
+            self.assertEqual(wake.decision,reason)
+
+    def test_default_vosk_only_triggers_chat_for_ma(self):
+        from mediassist.voice_keyword import VietnameseWake,VoiceTrigger
+        rec=Mock();model=N(vosk_model_find_word=lambda word: 1)
+        with patch.dict(sys.modules,{'vosk':N(KaldiRecognizer=Mock(return_value=rec))}),patch(
+                'mediassist.voice_keyword._vosk_model',return_value=model):
+            wake=VietnameseWake('not-used')
+        self.assertEqual(wake.triggers,{'mờ a':VoiceTrigger.CHAT,'em a':VoiceTrigger.CHAT})
+        rec.AcceptWaveform.return_value=True
+        for text in ('cứu tôi','tôi đau quá','em ơi','em à','mời anh','ở đây','[unk]'):
+            rec.Result.return_value=json.dumps(dict(text=text,result=[dict(word=w,conf=1) for w in text.split()]))
+            self.assertIsNone(wake.detect(b''))
+
+    async def test_ma_flushes_short_final_block_before_server(self):
+        from mediassist.voice_wake import wait_phrase
+        from mediassist.voice_keyword import VoiceTrigger
+        segmenter=N(push=Mock(return_value=bytes(9600)),conditioned_frame=bytes(960),
+                    active_frame=False,utterance_ended=True,reset=Mock())
+        async def frames(_):
+            if segmenter.push.called:await asyncio.Future()
+            return bytes(960)
+        detector=N(name='vosk',block_bytes=3840,detect=Mock(return_value=VoiceTrigger.CHAT))
+        ai=N(detect_wake=Mock(return_value=False))
+        player=N(cfg={'device':'test'},lock=asyncio.Lock())
+        with (patch('mediassist.voice_keyword.load_detector',return_value=detector),
+              patch('mediassist.voice_wake.shutil.which',return_value='/usr/bin/arecord'),
+              patch('mediassist.voice_wake.read_wake_frame',side_effect=frames),
+              patch('mediassist.voice_wake.asyncio.create_subprocess_exec',new=AsyncMock(return_value=N(stdout=None))),
+              patch('mediassist.voice_chat.stop_process',new=AsyncMock())):
+            self.assertIs(await asyncio.wait_for(wait_phrase(player,ai,{},segmenter),2),VoiceTrigger.CHAT)
+        detector.detect.assert_called_once_with(bytes(960),end_of_speech=True)
+        ai.detect_wake.assert_not_called()
+
     def test_vosk_waits_for_the_final_sos_and_rejects_questions_and_negation(self):
         from mediassist.voice_keyword import VietnameseWake, VoiceTrigger
 

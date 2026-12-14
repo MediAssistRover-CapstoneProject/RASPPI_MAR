@@ -45,13 +45,22 @@ class LocalizationNode:
         if self.session_context:
             from .navigation_session import SessionPoller
             self.session_poller=SessionPoller(cfg)
+        self.search=None;self.auto_seed=None;self.verification_sec=None;self.request_at=None
+        if self.session_context and self.cfg.get('scan_bootstrap'):
+            from .scan_bootstrap import BootstrapSearch
+            key=[cfg['robot_id'],self.cfg['map_id'],self.cfg['map_asset_hash'],self.hw['ros']['base_frame']]
+            path=Path(self.cfg['status_file']).parent/('pose-'+self.cfg['map_asset_hash']+'.json')
+            self.search=BootstrapSearch(path,key)
         self.output=self.node.create_publisher(String,'/mediassist/localization/status',10)
         self.initial=self.node.create_publisher(PoseWithCovarianceStamped,'/initialpose',10)
         qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL,reliability=ReliabilityPolicy.RELIABLE)
         self.node.create_subscription(OccupancyGrid,cfg['mapping']['map_topic'],self.on_map,qos)
         self.node.create_subscription(PoseWithCovarianceStamped,'/amcl_pose',self.on_pose,qos)
         self.node.create_subscription(ParticleCloud,'/particle_cloud',self.on_particles,qos_profile_sensor_data)
-        self.node.create_subscription(PoseWithCovarianceStamped,'/initialpose',self.on_initial,10)
+        # A managed seed is committed by bootstrap() with its BE revision.
+        # A late /initialpose echo must not mark a newer search as initialized.
+        if not self.session_context:
+            self.node.create_subscription(PoseWithCovarianceStamped,'/initialpose',self.on_initial,10)
         # Latest sensor data can be delivered while the quality timer computes a
         # grid score or writes its status. TF uses its own reentrant group.
         self.sensor_callbacks=ReentrantCallbackGroup()
@@ -62,11 +71,12 @@ class LocalizationNode:
         self.parameters=self.node.create_client(GetParameters,'/map_server/get_parameters')
         self.global_reset=self.node.create_client(Empty,'/reinitialize_global_localization')
         self.nomotion=self.node.create_client(Empty,'/request_nomotion_update')
-        self.node.create_timer(.25,self.tick)
+        self.node.create_timer(.2 if self.search else .25,self.tick)
 
     def seconds(self,stamp):return stamp.sec+stamp.nanosec/1e9
     def ros_now(self):return self.node.get_clock().now().nanoseconds/1e9
     def on_map(self,msg):
+        if getattr(self,'search',None):self.search.reset()
         m=self.meta;o=msg.info.origin;self.grid=None;self.matcher=None
         if (not all(math.isfinite(v) for v in (msg.info.resolution,o.position.x,o.position.y,yaw(o.orientation)))
                 or msg.header.frame_id!=self.hw['ros']['map_frame'] or msg.info.width!=m['width_px'] or msg.info.height!=m['height_px']
@@ -114,9 +124,14 @@ class LocalizationNode:
             if now-at>3:
                 self.pending.pop(key,None);future.cancel()
                 if key in self.states:self.active.pop(key,None)
-        if now-self.last_poll<1:return
-        self.last_poll=now
+        # During startup, re-check only missing ROS lifecycle services on the
+        # next timer tick. A full second of waiting costs several scans. Keep
+        # the normal 1 Hz cadence for active nodes and verified map hashes.
+        full_poll=now-self.last_poll>=1.
+        if full_poll:self.last_poll=now
+        elif self.initialized or not self.search:return
         for name,client in self.states.items():
+            if not full_poll and self.active.get(name,(False,))[0]:continue
             if not client.service_is_ready():self.active.pop(name,None)
             self.call(name,client,GetState.Request(),lambda r,n=name:self.active.update({n:(r.current_state.id==3,time.monotonic())}))
         def verified(response):
@@ -126,7 +141,8 @@ class LocalizationNode:
                 self.map_file_ok=loaded==self.map_yaml.resolve(strict=True) and map_fingerprint(loaded)==self.cfg['map_asset_hash']
                 self.file_verified_at=time.monotonic()
             except (OSError,ValueError,KeyError,IndexError):pass
-        self.call('map_file',self.parameters,GetParameters.Request(names=['yaml_filename']),verified)
+        if full_poll or not self.map_file_ok:
+            self.call('map_file',self.parameters,GetParameters.Request(names=['yaml_filename']),verified)
 
     def lifecycle_ready(self,now):return all(self.active.get(n,(False,-1e9))[0] and now-self.active[n][1]<3 for n in self.states)
     def map_ready(self,now):
@@ -134,30 +150,67 @@ class LocalizationNode:
         return (self.grid is not None and self.map_file_ok and now-self.file_verified_at<3
                 and len(publishers)==1 and publishers[0].node_name=='map_server')
 
+    def scan_seed(self,now):
+        """Use base-frame laser geometry before map->odom exists. No wheel commands."""
+        from rclpy.time import Time
+        from .geometry_diagnostics import planar_transform,scan_points
+        scan=self.scan
+        if scan is None:
+            self.error='SCAN_INSUFFICIENT';return
+        stamp=self.seconds(scan.header.stamp)
+        if not 0<=self.ros_now()-stamp<=self.cfg['max_sensor_age_sec']:
+            self.error='SCAN_INSUFFICIENT';self.search.reset();return
+        try:
+            sensor=self.tf.lookup_transform(self.hw['ros']['base_frame'],scan.header.frame_id,Time.from_msg(scan.header.stamp))
+            transform=planar_transform(sensor.transform)
+            points=[(x,y) for _,d,x,y in scan_points(scan,transform,max(1,math.ceil(len(scan.ranges)/320)))
+                    if max(.05,scan.range_min)<d<min(scan.range_max*.99,12.)]
+        except Exception:
+            self.error='WAITING_FOR_LIDAR_TF';return
+        if len(points)<max(40,self.cfg['min_valid_beams']):
+            self.error='SCAN_INSUFFICIENT';self.search.reset();return
+        pose=self.search.update(now,stamp,self.matcher,self.footprint,points,transform[:2])
+        self.error=self.search.reason
+        if pose:
+            self.node.get_logger().info('SCAN_BOOTSTRAP '+json.dumps(self.search.result))
+        return pose
+
     def bootstrap(self,now):
         from geometry_msgs.msg import PoseWithCovarianceStamped
         from std_srvs.srv import Empty
-        if not self.map_ready(now) or not self.lifecycle_ready(now):return
+        if not self.map_ready(now) or not self.lifecycle_ready(now):
+            if self.search and not self.initialized:self.search.reset()
+            return
         # A slow/offline BE may suspend motion, but must not suspend local
         # AMCL measurements for an already initialized map. No-motion updates
         # do not move wheels. A new seed/global initialization still needs
         # authorization, and tick() withholds READY while authorization is lost.
-        if self.authorization_error and not self.initialized:return
+        if self.authorization_error and not self.initialized:
+            if self.search:self.search.reset()
+            return
         if self.cfg['mode']=='manual' and not self.initialized:self.error='WAITING_FOR_INITIAL_POSE';return
         if not self.initialized:
-            if self.odom is None or abs(self.ros_now()-self.seconds(self.odom.header.stamp))>.6:return
+            search=getattr(self,'search',None) if self.cfg['mode']=='global' else None
+            if self.odom is None or not 0<=self.ros_now()-self.seconds(self.odom.header.stamp)<=.6:
+                if search:search.reset()
+                self.error='ODOM_AGE_SEC_STALE';return
             velocity=self.odom.twist.twist
             if not all(math.isfinite(v) for v in (velocity.linear.x,velocity.linear.y,velocity.angular.z)) or max(abs(velocity.linear.x),abs(velocity.linear.y),abs(velocity.angular.z))>.01:
+                if search:search.reset()
                 self.error='STOP_ROBOT_BEFORE_INITIALIZATION';return
-            if self.cfg['mode']=='seed':
+            if self.cfg['mode']=='seed' or search:
                 if self.initial.get_subscription_count()<1:return
-                p=self.cfg['initial_pose'];u,v=self.matcher.index(p['x_m'],p['y_m'])
+                p=self.scan_seed(now) if search else self.cfg['initial_pose']
+                if p is None:return
+                self.auto_seed=p if search else None
+                u,v=self.matcher.index(p['x_m'],p['y_m'])
                 if not (0<=u<self.matcher.w and 0<=v<self.matcher.h and 0<=self.grid.data[v*self.matcher.w+u]<25):
                     self.error='INITIAL_POSE_NOT_IN_KNOWN_FREE_SPACE';return
                 msg=PoseWithCovarianceStamped();msg.header.frame_id=self.hw['ros']['map_frame'];msg.header.stamp=self.node.get_clock().now().to_msg()
                 msg.pose.pose.position.x=p['x_m'];msg.pose.pose.position.y=p['y_m']
                 msg.pose.pose.orientation.z=math.sin(p['yaw_rad']/2);msg.pose.pose.orientation.w=math.cos(p['yaw_rad']/2)
-                msg.pose.covariance[0]=msg.pose.covariance[7]=.25**2;msg.pose.covariance[35]=.35**2
+                msg.pose.covariance[0]=msg.pose.covariance[7]=(.09 if search else .25)**2
+                msg.pose.covariance[35]=(.12 if search else .35)**2
                 self.on_initial(msg);self.initial.publish(msg);self.error='INITIAL_POSE_SENT'
             else:
                 def initialized(response):
@@ -266,16 +319,34 @@ class LocalizationNode:
                 initialization=descriptor['initialization'];revision=initialization['revision']
                 if revision!=self.initialization_revision:
                     self.initialization_revision=revision;self.cfg['mode']=initialization['mode'].lower()
+                    if self.search:self.search.reset()
+                    self.request_at=now;self.verification_sec=None;self.auto_seed=None
                     if initialization['mode']=='SEED':self.cfg['initial_pose']=initialization['pose']
                     self.initialized=self.ever_ready=False;self.boot_at=None;self.boot_ros=math.inf
                     self.pose=None;self.particles=[];self.gate=QualityGate(self.cfg);self.error='INITIALIZATION_REQUESTED'
                     if 'global' in self.pending:
                         future,_=self.pending.pop('global');future.cancel()
         self.poll_services(now);self.bootstrap(now)
-        sample=self.evidence(now);status=self.gate.update(now,sample)
+        sample=self.evidence(now)
+        if self.auto_seed and sample.get('pose') and not self.ever_ready:
+            from .scan_bootstrap import close_pose
+            sample['unique_seed']=close_pose(sample['pose'],self.auto_seed,.08,.10)
+        status=self.gate.update(now,sample)
         status=bootstrap_verdict(status,self.initialized,self.ever_ready,
             now-self.boot_at if self.boot_at is not None else 0.,self.cfg['bootstrap_timeout_sec'],self.error)
-        if status['ready']:self.ever_ready=True
+        if status['ready'] and self.auto_seed and not self.ever_ready:
+            from .scan_bootstrap import close_pose
+            if (not sample.get('stationary') or not close_pose(sample['pose'],self.auto_seed,.14,.18)
+                    or sample.get('scan_match',0)<max(.65,self.cfg['min_scan_match'])):
+                status.update(ready=False,reason='SCAN_AMBIGUOUS')
+                self.gate.reset()
+        if status['ready'] and not self.authorization_error:
+            if not self.ever_ready and self.request_at is not None:self.verification_sec=round(now-self.request_at,2)
+            self.ever_ready=True
+            if self.search and sample.get('stationary') and status['reason']=='LOCALIZED':
+                self.search.remember(now,sample['pose'])
+        if self.verification_sec is not None:status['verification_sec']=self.verification_sec
+        if self.auto_seed and self.ever_ready:status['scan_verified']=True
         if self.authorization_error:
             # Keep evaluating the same local hypothesis while publishing NOT
             # READY. Resetting the gate on every HTTP failure discards a good
@@ -310,6 +381,7 @@ def main():
     except KeyboardInterrupt:pass
     finally:
         if guard.session_poller:guard.session_poller.close()
+        if guard.search:guard.search.close()
         executor.shutdown()
         guard.node.destroy_node()
         if rclpy.ok():rclpy.shutdown()

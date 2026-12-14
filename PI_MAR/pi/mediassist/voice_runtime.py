@@ -12,11 +12,12 @@ from .contracts import StepError
 
 def configuration(worker):
     value=worker.setdefault('voice_chat',{})
-    for key,default in dict(enabled=False,sos_enabled=True,config_file='/home/ubuntu/mar-secrets/voice-ai.json',
-                            idle_settle_sec=2.,start_timeout_sec=12,confirmation_timeout_sec=20,max_turns=10,
+    for key,default in dict(enabled=False,sos_enabled=True,sos_wake_enabled=False,
+                            config_file='/home/ubuntu/mar-secrets/voice-ai.json',
+                            idle_settle_sec=.5,start_timeout_sec=12,confirmation_timeout_sec=20,max_turns=10,
                             patrol_pause_timeout_sec=20.).items():
         value.setdefault(key,default)
-    if type(value['enabled']) is not bool or type(value['sos_enabled']) is not bool:
+    if any(type(value[key]) is not bool for key in ('enabled','sos_enabled','sos_wake_enabled')):
         raise StepError('INVALID_VOICE_CHAT_CONFIG')
     if not isinstance(value['config_file'],str) or not (Path(value['config_file']).is_absolute()
                                                         or PurePosixPath(value['config_file']).is_absolute()):
@@ -98,8 +99,8 @@ class VoiceRuntime:
             logging.info('VOICE_STATE %s',state);self.last_state=state
 
     def available(self,wake=False):
-        from .media_runtime import audio_reserved
-        if audio_reserved():return False
+        from .media_runtime import audio_reserved, sos_prompt_active
+        if audio_reserved() or sos_prompt_active():return False
         value=self.reader.read()
         if value.get('handoverPromptActive'):return False
         patrol_wake=(wake and time.monotonic()-self.admission_at<3.
@@ -109,16 +110,16 @@ class VoiceRuntime:
                     or (self.handoff or patrol_wake or wake and value.get('patrolMoveJobId'))
                     and value.get('status')=='BUSY'))
 
-    async def refresh_availability(self,interaction_id=None):
-        """At most one admission GET per second; only the BE admits a patrol wake."""
+    async def refresh_availability(self,interaction_id=None,*,min_interval=1.):
+        """Throttle repeated checks for the same session, never reuse a pre-START decision."""
         now=time.monotonic()
-        if now-self.admission_checked_at<1.:
+        if self.admission_interaction==interaction_id and now-self.admission_checked_at<min_interval:
             return self.wake_admission
         self.admission_checked_at=now
         try:
             value=await asyncio.to_thread(self.be_client.availability,interaction_id)
         except (StepError,OSError,ValueError):
-            self.wake_admission={};self.admission_at=0.
+            self.wake_admission={};self.admission_at=0.;self.admission_interaction=interaction_id
             return {}
         self.wake_admission=value;self.admission_at=time.monotonic();self.admission_interaction=interaction_id
         return value
@@ -147,11 +148,24 @@ class VoiceRuntime:
 
     async def await_conversation_ready(self,interaction_id):
         deadline=time.monotonic()+self.options['patrol_pause_timeout_sec']
+        last_busy=False
+        fast_until=0.
         while time.monotonic()<deadline:
-            from .media_runtime import audio_reserved
+            from .media_runtime import audio_reserved, sos_prompt_active
             self.check_lease()
-            if not self.reader.read().get('connected') or audio_reserved():return False
-            view=await self.refresh_availability(interaction_id)
+            local=self.reader.read()
+            if not local.get('connected') or audio_reserved() or sos_prompt_active():return False
+            idle=local.get('status')=='IDLE'
+            transitioned=last_busy and idle
+            last_busy=local.get('status')=='BUSY'
+            # A confirmed patrol stop can cross the MQTT heartbeat and stop ACK.
+            # Recheck on the local transition, then briefly poll faster only when
+            # idle and waiting for BE to settle this particular interaction.
+            interval=0. if transitioned else (.3 if idle and time.monotonic()<fast_until else 1.)
+            view=await self.refresh_availability(interaction_id,min_interval=interval)
+            if idle and not fast_until and (view.get('state') in ('WAITING_FOR_STOP','PATROL_STOPPING')
+                    or view.get('patrolJobId') and view.get('reason')=='ROBOT_NOT_IDLE'):
+                fast_until=time.monotonic()+1.2
             # A pre-start admission cannot authorize a conversation. Only an
             # exact interaction query after START and local stop can do so.
             if (self.admission_interaction==interaction_id and view.get('conversationReady') is True
@@ -175,6 +189,11 @@ class VoiceRuntime:
         task=asyncio.create_task(operation)
         try:
             while not task.done():
+                # Release ALSA before any potentially slow availability GET.
+                from .media_runtime import audio_reserved, sos_prompt_active
+                if audio_reserved() or sos_prompt_active():
+                    self.report('YIELD_TO_SOS_AUDIO')
+                    return False,None
                 state=self.reader.read() if wake else {}
                 if wake and state.get('status')=='BUSY' and not state.get('patrolMoveJobId'):
                     await self.refresh_availability()
@@ -228,7 +247,6 @@ class VoiceRuntime:
             logging.info('VOICE_PREWARM_DEFERRED code=%s',getattr(error,'code',type(error).__name__))
 
     async def handle_sos(self, trigger, sos, ai):
-        from .media_runtime import audio_reserved
         from .speech import SpeechPlayer
         from .voice_chat import say
         from .voice_keyword import VoiceTrigger
@@ -262,12 +280,9 @@ class VoiceRuntime:
             incident_id = None
         if incident_id:
             await announce_sos_wait(self.worker['speech'], incident_id)
-        elif not audio_reserved():
-            reply = 'Tôi chưa xác nhận được đã gửi SOS. Hãy gọi nhân viên y tế gần nhất.'
-            try:
-                await say(player, reply, False, ai)
-            except (StepError, OSError) as error:
-                logging.info('VOICE_SOS_FEEDBACK_UNAVAILABLE code=%s', getattr(error, 'code', type(error).__name__))
+        else:
+            await announce_sos_wait(self.worker['speech'], None, phase='UNCONFIRMED',
+                                    confirmed=getattr(sos, 'confirmed', None))
 
     async def run_available(self,config):
         from .voice_chat import wait_for_wake,conversation,AiClient,History
@@ -305,7 +320,9 @@ class VoiceRuntime:
                     if self.prewarm_task is None:
                         self.prewarm_task=asyncio.create_task(self.prepare_audio(ai,self.be_client))
                     self.report('WAIT_WAKE')
-                    woke,trigger=await self.guarded(wait_for_wake(self.worker,ai,sos=sos is not None),wake=True)
+                    # Recover outstanding SOS receipts independently of the idle vocabulary.
+                    sos_wake=sos is not None and self.options['sos_wake_enabled']
+                    woke,trigger=await self.guarded(wait_for_wake(self.worker,ai,sos=sos_wake),wake=True)
                     idle_since=None
                     if not woke:continue
                     # The live catalog supplies the current profile. An older
@@ -314,10 +331,12 @@ class VoiceRuntime:
                         ai.cancel_pending()
                         self.prewarm_task.cancel()
                         await asyncio.gather(self.prewarm_task,return_exceptions=True)
-                    if sos is not None and trigger in (VoiceTrigger.SOS, VoiceTrigger.SOS_QUESTION):
-                        await self.handle_sos(trigger, sos, ai)
+                    if trigger in (VoiceTrigger.SOS, VoiceTrigger.SOS_QUESTION, VoiceTrigger.SOS_DECLINED):
+                        if sos_wake and trigger is not VoiceTrigger.SOS_DECLINED:
+                            await self.handle_sos(trigger, sos, ai)
                         continue
                     self.report('CHECK_WAKE')
+                    opening=time.monotonic()
                     state=self.reader.read()
                     if state.get('status')=='BUSY' and state.get('patrolMoveJobId'):
                         # The worker can arm the microphone locally. Only a
@@ -333,6 +352,7 @@ class VoiceRuntime:
                         await asyncio.to_thread(history.recover)
                         start_task=asyncio.create_task(asyncio.to_thread(history.start,lease_supported=True))
                         sid=await asyncio.shield(start_task)
+                        started=time.monotonic()
                         ready=asyncio.Event()
                         self.lease_task=asyncio.create_task(self.keep_interaction(sid,ready))
                         first=asyncio.create_task(ready.wait())
@@ -343,6 +363,7 @@ class VoiceRuntime:
                             first.cancel();await asyncio.gather(first,return_exceptions=True)
                         self.report('WAIT_PATROL_STOP')
                         if not await self.await_conversation_ready(sid):continue
+                        admitted=time.monotonic()
                         actions=VoiceActions(self.be_client,settings,config.parent/'voice-chat-session.json')
                         checked,catalog=await self.guarded(asyncio.to_thread(actions.catalog))
                         if not checked:continue
@@ -351,6 +372,10 @@ class VoiceRuntime:
                         if catalog.get('navigationSession',{}).get('sessionId')!=self.worker['navigation_session']['session_id']:
                             raise StepError('VOICE_SESSION_CHANGED')
                         self.report('CHATTING')
+                        now=time.monotonic()
+                        logging.info('VOICE_OPEN_TIMING admission_start_ms=%d lease_stop_ms=%d catalog_ms=%d total_ms=%d',
+                            round((started-opening)*1000),round((admitted-started)*1000),
+                            round((now-admitted)*1000),round((now-opening)*1000))
                         completed,_=await self.guarded(conversation(self.worker,config,max_turns=self.options['max_turns'],
                             initial_catalog=catalog,before_dispatch=self.submitting,log_transcripts=False,
                             start_timeout=self.options['start_timeout_sec'],ai_client=ai,be_client=self.be_client,
@@ -371,8 +396,10 @@ class VoiceRuntime:
                         try:await asyncio.shield(asyncio.to_thread(history.close,history_status))
                         except Exception as error:
                             logging.warning('VOICE_HISTORY_CLOSE_PENDING code=%s',getattr(error,'code',type(error).__name__))
-                        self.wake_admission={};self.admission_at=0.
-                    self.report('WAIT_ROBOT_IDLE');await asyncio.sleep(1)
+                        self.wake_admission={};self.admission_at=0.;self.admission_checked_at=-float('inf')
+                        self.admission_interaction=None
+                    # idle_settle_sec already guards rearming after playback.
+                    self.report('WAIT_ROBOT_IDLE')
                 except asyncio.CancelledError:raise
                 except Exception as error:
                     # AI/DNS/USB errors never terminate the motion stack.

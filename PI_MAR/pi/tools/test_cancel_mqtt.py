@@ -25,6 +25,7 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
         self.worker.store = self.store
         self.worker.shutting_down = False
         self.worker.active = None
+        self.worker.unconfirmed_move_step = None
         self.worker.outbox_wakeup = asyncio.Event()
 
     def tearDown(self):
@@ -32,8 +33,10 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     def cancel(self):
+        from datetime import datetime, timedelta, timezone
         identity = str(uuid4())
         return dict(commandId=identity, correlationId=identity, commandType='CANCEL_STEP',
+                    expiresAt=(datetime.now(timezone.utc)+timedelta(seconds=30)).isoformat(),
                     jobId=self.step['jobId'], jobStepId=self.step['jobStepId'])
 
     async def test_cancel_overtakes_execute_and_survives_restart(self):
@@ -74,6 +77,25 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
         with patch('mediassist.step_worker.validate_command'):
             await self.worker.command(self.cancel())
         self.assertIsNotNone(self.worker.active)
+
+    async def check_patrol_cancel(self,stopped):
+        from unittest.mock import AsyncMock
+        self.step['params']['mode']='PATROL'
+        self.store.accept(self.step)
+        self.worker.active=self.step
+        self.worker.task=asyncio.create_task(asyncio.sleep(5))
+        self.worker.adapter=N(stop=AsyncMock(return_value=stopped))
+        self.worker.heartbeat_requested=False
+        with patch('mediassist.step_worker.validate_command'):
+            await self.worker.command(self.cancel())
+        self.assertIs(self.worker.heartbeat_requested,stopped)
+        self.assertEqual(self.worker.last_result['physicalStopConfirmed'],stopped)
+
+    async def test_patrol_sends_immediate_heartbeat_after_confirmed_stop(self):
+        await self.check_patrol_cancel(True)
+
+    async def test_patrol_never_reports_success_without_stop_proof(self):
+        await self.check_patrol_cancel(False)
 
 
 if __name__ == '__main__':

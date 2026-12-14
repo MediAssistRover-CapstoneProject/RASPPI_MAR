@@ -48,7 +48,7 @@ class ForwardProfileTests(unittest.TestCase):
         a=RosAdapter.__new__(RosAdapter)
         a.worker={'navigation_runtime':{'controller':'HOLONOMIC_DWB'}}
         a.cfg={'max_speed_mps':.35,'motion':{'allow_strafe':True,'allow_reverse':True,
-               'max_reverse_speed_mps':.15,'max_angular_speed_rps':.8}}
+               'max_reverse_speed_mps':.35,'lidar_braking':{'max_reverse_mps':.15},'max_angular_speed_rps':.8}}
         a.navigation_velocity=lambda:((-.3,.12,.04),True)
         a.navigation_velocity_output=Mock()
         with patch.dict(sys.modules,{'geometry_msgs.msg':N(Twist=lambda:N(linear=N(x=0.,y=0.),angular=N(z=0.)))}):
@@ -75,7 +75,7 @@ class ForwardProfileTests(unittest.TestCase):
                 a=RosAdapter.__new__(RosAdapter)
                 a.worker={'navigation_runtime':{'controller':'HOLONOMIC_DWB'}}
                 a.cfg={'max_speed_mps':hardware,'motion':{'allow_strafe':True,'allow_reverse':True,
-                    'max_reverse_speed_mps':reverse,'max_angular_speed_rps':angular}}
+                    'max_reverse_speed_mps':reverse,'lidar_braking':{'max_reverse_mps':.25},'max_angular_speed_rps':angular}}
                 a.navigation_velocity=lambda:(desired,True);a.navigation_velocity_output=Mock()
                 if zone is not None:
                     a.zones=N(zones=[1],cap=lambda pose,requested:zone)

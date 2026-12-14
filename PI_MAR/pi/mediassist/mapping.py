@@ -447,7 +447,9 @@ class MappingManager:
                                        goal=navigator.target, passage=navigator.passage)
                 else:
                     from .frontier_mapping import guidance
-                    plan_result,plan_error=self.exploration.poll(grid[0],pose,map_revision,now,auto.run_id,now-auto.start_at,auto.travel)
+                    plan_result,plan_error=self.exploration.poll(
+                        grid[0],pose,map_revision,now,auto.run_id,now-auto.start_at,auto.travel,
+                        active_goal=navigator.target if navigator else None)
                     heading=guidance(plan_result,pose) if not navigator else None
             # Keep an active route through temporary coverage changes. The
             # navigator can replace it only after verifying the old frontier.
@@ -544,7 +546,8 @@ class MappingManager:
                     auto.reason=(navigator.recovery_reason if was_egress else 'MAPPING_OBSERVING_ROTATION' if z else
                                  'MAPPING_REPOSITIONING' if x or y else
                                  navigator.recovery_reason or 'REPLANNING_AFTER_SIDEWAYS')
-                elif plan_result is None and not following_existing:x,z=0.,0.;auto.reason='PLANNING_FRONTIERS'
+                elif plan_result is None and not following_existing:
+                    x,y,z=0.,0.,0.;moving=False;auto.reason='PLANNING_FRONTIERS'
                 elif plan_result and plan_result.get('reason')=='FRONTIER_CLUSTER_DEFERRED' and not continue_goal:
                     # A blocked cluster cannot count as completed coverage.
                     x,y,z=0.,0.,0.
@@ -730,7 +733,8 @@ class MappingManager:
             return None if vector is None else [round(v,4) if math.isfinite(v) else None for v in vector]
         self.adapter.node.get_logger().info('MAPPING_MOTION '+json.dumps({
             'run':auto.run_id,'reason':auto.reason,'returning':auto.returning,'map_revision':revision,
-            'plan':(plan or {}).get('reason'),'gate':gate.get('reason') if isinstance(gate,dict) else None,
+            'plan':(plan or {}).get('reason'),'handoff':bool((plan or {}).get('handoff')),
+            'gate':gate.get('reason') if isinstance(gate,dict) else None,
             'guard':guard_reason,'nav2':sample(requested),'scan_limited':sample(limited),'published':sample(published)
         },separators=(',',':')))
 

@@ -489,7 +489,8 @@ Ví dụ cấu hình (file AI vẫn giữ riêng bên ngoài repo):
 "voice_chat": {
   "enabled": true,
   "config_file": "/home/ubuntu/mar-secrets/voice-ai.json",
-  "idle_settle_sec": 2,
+  "sos_wake_enabled": false,
+  "idle_settle_sec": 0.5,
   "start_timeout_sec": 12,
   "max_turns": 10
 }
@@ -517,6 +518,27 @@ Từ khóa hiện tại là **“M A”**, đọc “Mờ A” hoặc “Em A”
 ```
 
 Khi `local_engine=auto`, tiến trình voice ưu tiên Vosk tiếng Việt nếu có model.
+Mặc định chỉ “M A” mở phiên. Các câu “cứu tôi”, “tôi đau quá” không kích hoạt
+SOS khi đang chờ. Nút SOS, báo té ngã và gửi lại yêu cầu đã ghi nhận vẫn độc lập.
+Để nghe thêm các câu cầu cứu, bật `voice_chat.sos_wake_enabled` và giữ
+`voice_chat.sos_enabled=true`. Chờ tiếng bíp sau lời chào rồi nói yêu cầu.
+Đối chiếu `VOICE_WAKE_LOCAL_MATCH` hoặc `VOICE_WAKE_RESULT detected=True` với
+`VOICE_OPEN_TIMING`, `VOICE_TTS_TIMING` và `VOICE_MIC_READY` để đo thời gian mở mic.
+
+Trong MOVE tuần tra, Vosk có thể giảm tiếng nền trầm duy trì liên tục nếu
+Pi có NumPy. `wake.patrol_noise_filter=false` tắt bộ lọc này. Âm thanh gửi
+đến bộ nhận dự phòng, âm thanh cuộc gọi và các câu SOS không qua bộ lọc.
+`VOICE_WAKE_LOCAL_STATS` ghi số lần điểm từ thấp, rớt khối, mẫu quá cũ và
+số khung đã lọc. `VOICE_WAKE_SOURCE server` cho biết server nhận trước.
+Sau khi dừng MOVE tuần tra có xác nhận, Pi gửi ngay heartbeat trạng thái thật
+và chờ BE xác nhận phiên sẵn sàng trước khi bắt đầu đọc lời chào.
+
+Tốc độ hội thoại AI và các câu qua BE dùng cấu hình `/api/v1/admin/speech-settings`.
+Với `speedMultiplier=1.3`, giữ `speed_wpm=150` cho câu thông thường. Pi chỉ áp dụng
+1,30× riêng cho eSpeak và bộ WAV SOS ngoại tuyến. Khi đổi tốc độ ngoại tuyến,
+cập nhật `offline_wpm` rồi chạy `python3 -m mediassist.sos_phrases` trong thư mục
+`pi` trên máy có espeak-ng. File thu âm phát lại và cuộc gọi trực tiếp giữ nguyên.
+
 Trong môi trường Python chạy voice, cài `vosk==0.3.45`, giải nén
 [`vosk-model-small-vn-0.4.zip`](https://alphacephei.com/vosk/models/vosk-model-small-vn-0.4.zip)
 vào `/home/ubuntu/mar-models/`. SHA-256 của file ZIP đã thử là

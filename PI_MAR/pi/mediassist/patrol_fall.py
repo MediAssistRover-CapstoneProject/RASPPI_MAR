@@ -12,12 +12,15 @@ import time
 import urllib.error
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .camera_preview import CameraPreview, encode_jpeg
 from .contracts import StepError
 from .fall_depth import DepthFrames, configuration as depth_configuration, measure_person, project_person
 from .navigation_session import SessionClient
+from .fall_ranging import add_ranges, alternative_anchors, clear_view, is_ken, match
+from .fall_location_update import PendingLocations
+from .ken_floor_review import KenFloorReview
 
 
 def floor_probe_joints(candidate, person):
@@ -96,8 +99,11 @@ def read_token(path):
 
 class Capture:
     """ROS owns creation/destruction; at most one RGB and six bounded depth frames."""
-    def __init__(self, observer, active):
+    def __init__(self, observer, active, *, latest=False):
         self.observer, self.active = observer, active
+        # The continuous loop limits submissions itself. Keep one *fresh*
+        # unencoded RGB image rather than rate-limiting the camera a second time.
+        self.latest = latest
         self.preview = self.depth = None
 
     async def set_enabled(self, enabled):
@@ -117,7 +123,8 @@ class Capture:
                     if cfg is not None:
                         self.depth = DepthFrames(adapter.node, cfg)
                         self.depth.start()
-                    self.preview = CameraPreview(adapter, self.observer.camera, self.active,
+                    cfg_rgb = dict(self.observer.camera, sample_every_frame=True) if self.latest else self.observer.camera
+                    self.preview = CameraPreview(adapter, cfg_rgb, self.active,
                                                  retain_header=cfg is not None)
                 elif not enabled:
                     if self.preview is not None:
@@ -184,6 +191,7 @@ class PatrolFallObserver:
         self.work = None
         self.monitoring_session = str(uuid4())
         self.monitor_worker = None
+        self.fall_prompt_task = None
         self.monitor_state = None
         self.ground_warning_at = 0.
         self.ground_height_m = None
@@ -219,6 +227,15 @@ class PatrolFallObserver:
         self.last_moving_floor = None
         self.last_stationary_limb = None
 
+    def range_overlay(self, result, pair, size):
+        # Diagnostics must never suppress a visual report or block a stop.
+        try:
+            add_ranges(result,pair,size,self.config.get('depth'))
+        except (StepError, ValueError, TypeError, ArithmeticError, AttributeError, KeyError) as error:
+            if time.monotonic() >= getattr(self,'range_warning_at',0.):
+                logging.info('FALL_RANGE_UNAVAILABLE code=%s',getattr(error,'code',type(error).__name__))
+                self.range_warning_at=time.monotonic()+10.
+
     def display_overlay(self, result=None, status='OK'):
         """Latest-only ROS metadata. No network await or image conversion here."""
         if self.overlay_publisher is None:return
@@ -231,8 +248,9 @@ class PatrolFallObserver:
             if status!='OK':
                 value=dict(captured_at=datetime.now(timezone.utc).isoformat(),width=640,height=480,detections=[])
             value['status']=status
-            clean=overlay_value(value)
+            clean=overlay_value(value, algorithm=result.get('algorithm') if result else None)
             self.overlay_publisher.publish(self.overlay_string(data=json.dumps(clean,separators=(',',':'))))
+            self.overlay_joint_count = sum(len(d.get('joints', ())) for d in clean['detections'])
             self.overlay_published = getattr(self, 'overlay_published', 0) + 1
             self.overlay_status_at=now
         except Exception as error:
@@ -361,6 +379,7 @@ class PatrolFallObserver:
             transform = self.adapter.tf_buffer.lookup_transform(base, rgb.header.frame_id, Time.from_msg(rgb.header.stamp))
             position = project_person(measurement, transform.transform, 0., end_on=True,
                                       limb_roles=person.get('keypoint_roles'),
+                                      ken=is_ken(result,match(result,person)),
                                       max_height=depth['end_on_max_height_m'])
         except (TransformException, StepError, ValueError):
             self.observation._count_gate('MOVING_FLOOR_DEPTH_REJECTED')
@@ -432,7 +451,7 @@ class PatrolFallObserver:
                 for item in overlay['detections']]}
         return {**proposal,'suspected_fall':True},position
 
-    def patient_location(self, pair, result, size, captured_at, revision, stationary=True):
+    def patient_location(self, pair, result, size, captured_at, revision, stationary=True, *, anchor_trial=None):
         floor_posture = result.get('detection_kind') == 'PERSON_ON_FLOOR'
         end_on=result.get('_depth_only_candidate') is True
         self.ground_height_m = None
@@ -449,19 +468,45 @@ class PatrolFallObserver:
             return None
         self.location_reason = 'PERSON_GEOMETRY_UNAVAILABLE'
         person = result.get('person')
+        if person is None and result.get('suspected_fall') and result.get('detection_kind') == 'FALL_TRANSITION':
+            # A single tracked Ken can have a transition without a dedicated
+            # hip pair. Only use scored joints from this same captured image.
+            overlay = result.get('overlay')
+            if isinstance(overlay,dict) and (overlay.get('width'),overlay.get('height')) == size:
+                detections=overlay.get('detections')
+                if (isinstance(detections,list) and len(detections)==1 and is_ken(result,detections[0])
+                        and detections[0].get('state')=='SUSPECTED_FALL'):
+                    person=dict(image_width=size[0],image_height=size[1],bbox=detections[0].get('bbox'),
+                                track_id=detections[0].get('track_id'),tracking_revision=overlay.get('tracking_revision'))
         if not isinstance(person, dict) or (person.get('image_width'), person.get('image_height')) != size:
             return None
         keypoints = person.get('keypoints')
-        if not isinstance(keypoints, list) or len(keypoints) != 2:
-            return None
+        if anchor_trial is None and (not isinstance(keypoints, list) or len(keypoints) != 2):
+            if (pair[0].width,pair[0].height) != size:
+                return None
+            anchor_trial = alternative_anchors(result,person,pair,self.config['depth'],self.location_diagnostics)
+            if anchor_trial is None:
+                return None
         from rclpy.time import Time
         from tf2_ros import TransformException
 
         rgb = pair[0]
         ros = self.adapter.cfg['ros']
         stamp = Time.from_msg(rgb.header.stamp)
+        box = match(result, person)
+        ken = is_ken(result,box)
+        roles = person.get('keypoint_roles')
         try:
-            measurement = measure_person(pair, keypoints, self.config['depth'],self.location_diagnostics)
+            if anchor_trial is None:
+                measurement = measure_person(pair, keypoints, self.config['depth'],self.location_diagnostics)
+                if measurement and ken and not .008 <= math.dist(*measurement[0]) <= .34:
+                    measurement = None
+                    self.location_diagnostics['reason']='DEPTH_BODY_SPAN_INVALID'
+                if (measurement is None and ken and self.location_diagnostics.get('reason') in
+                        ('DEPTH_ANCHORS_OVERLAP','DEPTH_KEYPOINT_UNAVAILABLE','DEPTH_BODY_SPAN_INVALID')):
+                    anchor_trial = alternative_anchors(result,person,pair,self.config['depth'],self.location_diagnostics)
+            if anchor_trial is not None:
+                measurement,roles=anchor_trial
         except (StepError, ValueError) as error:
             self.location_reason = getattr(error,'code','DEPTH_PROJECTION_INVALID')
             return None
@@ -469,10 +514,10 @@ class PatrolFallObserver:
             self.location_reason = self.location_diagnostics.get('reason','DEPTH_PROJECTION_UNAVAILABLE')
             return None
 
-        projection=dict(end_on=end_on,limb_roles=person.get('keypoint_roles'),
+        projection=dict(end_on=end_on,limb_roles=roles,ken=ken,
                         max_height=min(.45,(self.config.get('depth') or {}).get('end_on_max_height_m',.30)),
                         diagnostics=self.location_diagnostics,
-                        hip_midpoint=person.get('keypoint_roles')==['hip','hip'])
+                        hip_midpoint=roles==['hip','hip'])
         base = ros.get('base_frame')
         if floor_posture and isinstance(base, str) and base.rsplit('/', 1)[-1] == 'base_footprint':
             # The calibrated base_footprint plane is independent of AMCL/map.
@@ -511,6 +556,9 @@ class PatrolFallObserver:
             self.location_reason = self.location_diagnostics.get('reason','DEPTH_PROJECTION_UNAVAILABLE')
             return None
         estimated = position.pop('belowFloorEstimate', False)
+        if ken and floor_posture and not estimated and not -.06 <= position['floorHeightM'] <= .12:
+            self.location_reason='KEN_FLOOR_HEIGHT_INVALID'
+            return None
         if floor_posture and not estimated:
             # Keep local height evidence even if the map plane disagrees.
             # In that case staff can review the camera without a map point.
@@ -526,6 +574,9 @@ class PatrolFallObserver:
         elif position['floorHeightM'] > .65:
             self.location_reason = 'PERSON_NOT_NEAR_FLOOR'
             return None
+        if not clear_view(self.adapter.worker,transform.transform,position):
+            self.location_reason='DEPTH_MAP_VIEW_OBSTRUCTED'
+            return None
         context = self.adapter.worker.get('navigation_session', {})
         session_id, init_revision = revision
         live = self.stationary_revision() if stationary else self.current_revision()
@@ -537,10 +588,14 @@ class PatrolFallObserver:
                         mapId=context['map_id'], mapAssetHash=context['map_asset_hash'],
                         initializationRevision=init_revision)
         if estimated:
+            if box is not None:box['map_quality']='ESTIMATED'
             self.patient_location_estimate = location
             self.location_reason = 'DEPTH_BELOW_FLOOR_ESTIMATE'
             return None
         self.location_reason = 'READY'
+        if box is not None:
+            box.pop('estimate_method',None)
+            box.update(map_quality='VERIFIED',range_quality='MEASURED',depth_m=position['rangeM'])
         return location
 
     def ground_valid(self, result, position):
@@ -561,23 +616,74 @@ class PatrolFallObserver:
             return self.ground_valid(result, {'floorHeightM': height})
         return result.get('_depth_only_candidate') is not True and result.get('visual_review_eligible') is True
 
-    async def report(self, step, result, captured_at, patient_location=None):
+    def ken_review(self, review, result, pair, size, captured, session, revision, moving):
+        try:
+            return review.update(self,result,pair,size,captured,session,revision,moving)
+        except (StepError,ValueError,TypeError,ArithmeticError,KeyError,AttributeError,ImportError,IndexError) as error:
+            review.reset()
+            if time.monotonic() >= getattr(self,'ken_warning_at',0.):
+                logging.info('KEN_CLUSTER_SAMPLE_SKIPPED code=%s',getattr(error,'code',type(error).__name__))
+                self.ken_warning_at = time.monotonic()+10.
+            return result,None,None
+
+    def report_cluster(self, estimate, key, revision, moving, result, position):
+        if (position is None and estimate and estimate.key == key
+                and not moving and revision and self.stationary_revision()==revision
+                and not result.get('_depth_only_candidate') and self.location_reason not in
+                ('PERSON_NOT_NEAR_FLOOR','DEPTH_MAP_VIEW_OBSTRUCTED','NAVIGATION_CONTEXT_CHANGED',
+                 'KEN_FLOOR_HEIGHT_INVALID','MAP_FLOOR_DISAGREES')):
+            return estimate
+        return None
+
+    def queue_fall_prompt(self, event, response):
+        """An accepted report may speak even when no staff media session is open."""
+        speech = getattr(self.be, 'cfg', {}).get('speech', {})
+        if not speech.get('enabled') or (self.fall_prompt_task and not self.fall_prompt_task.done()):
+            return
+        try:
+            receipt = json.loads(response) if isinstance(response, (str, bytes)) else response
+            # A coalesced report can reference an older event. Never announce it again.
+            if not isinstance(receipt, dict) or receipt.get('detectionEventId') != event['eventId']:
+                return
+            incident_id = str(UUID(str(receipt['incidentId'])))
+        except (KeyError, TypeError, ValueError):
+            return
+        set_prompt = getattr(self.monitor_worker, 'set_handover_prompt', None)
+
+        async def play():
+            try:
+                from .voice_sos import announce_sos_wait
+                await announce_sos_wait(speech, incident_id, fall=True, set_prompt=set_prompt)
+            except Exception as error:
+                # Audio cannot turn an accepted incident into a retry or delay stop evidence.
+                logging.warning('FALL_PROMPT_UNAVAILABLE code=%s', type(error).__name__)
+
+        self.fall_prompt_task = asyncio.create_task(play(), name='fall-review-wait')
+
+    async def report(self, step, result, captured_at, patient_location=None, *, cluster=None, review=False):
         body = dict(eventId=str(uuid4()), jobStepId=step['jobStepId'], detectedAt=captured_at,
                     confidence=result['confidence'], algorithm=result['algorithm'],
                     detectionKind=result.get('detection_kind', 'FALL_TRANSITION'))
         if patient_location is not None:
             body['patientLocation'] = patient_location
+        elif review:
+            body['visualReview'] = True
+            if cluster:
+                body.update(estimateMethod=cluster.method,patientLocationEstimate=cluster.location)
         try:
-            await asyncio.wait_for(asyncio.to_thread(self.be.request, '/api/v1/pi/patrol-fall-events', body), 5.)
+            receipt = await asyncio.wait_for(asyncio.to_thread(self.be.request, '/api/v1/pi/patrol-fall-events', body), 5.)
         except (StepError, OSError, asyncio.TimeoutError):
             logging.warning('PATROL_FALL_REPORT_UNCONFIRMED event=%s', body['eventId'])
             raise StepError('PATROL_FALL_REPORT_UNCONFIRMED') from None
+        self.queue_fall_prompt(body, receipt)
         logging.warning('PATROL_FALL_REVIEW_REQUIRED event=%s rgbd_position_submitted=%s',
                         body['eventId'], patient_location is not None)
         raise StepError('PATROL_FALL_REVIEW_REQUIRED')
 
     async def observe(self, step):
         from .media_runtime import audio_reserved
+        from .fall_observation import report_identity
+        ken = KenFloorReview()
 
         window = step['params']['window_sec']
         deadline = time.monotonic() + window if window < 3 else None
@@ -635,18 +741,26 @@ class PatrolFallObserver:
                         or time.monotonic() - sample[-1] > 1.2):
                     continue
                 successful += 1
+                self.range_overlay(result,pair,size)
+                zone_result = result
+                result,estimate,_ = self.ken_review(ken,result,pair,size,sample[-2],session,revision,False)
                 self.display_overlay(result)
                 # The checkpoint owns inference while continuous observation
                 # yields. Feed that same result to its restricted-zone consumer.
                 worker = self.monitor_worker
                 if self.restricted_enabled and worker is not None and worker.active is step:
-                    self.restricted.update(worker, result, pair, size, sample[-2], revision)
+                    self.restricted.update(worker, zone_result, pair, size, sample[-2], revision)
                 if result['suspected_fall'] or isinstance(result.get('floor_candidate'),dict):
                     result,position=self.observation_location(pair,result,size,sample[-2],revision)
                     if result is None:continue
-                    if result.get('_depth_only_candidate'):self.display_overlay(result)
-                    if self.ground_valid(result, position):
-                        await self.report(step, result, sample[-2], position)
+                    if position or result.get('_depth_only_candidate'):self.display_overlay(result)
+                    key = report_identity(result,session)
+                    cluster = self.report_cluster(estimate,key,revision,False,result,position)
+                    review = bool(cluster or (position is None and key and is_ken(result,match(result,
+                        dict(track_id=key[2],tracking_revision=key[1]))) and self.visual_floor_review(
+                            result,None,self.camera_moving())))
+                    if self.ground_valid(result, position) or review:
+                        await self.report(step,result,sample[-2],position,cluster=cluster,review=review)
             if successful < (1 if window < 3 else 3):
                 raise StepError('PATROL_FALL_DATA_UNAVAILABLE')
             logging.info('PATROL_FALL_WINDOW_COMPLETED samples=%d step=%s', successful, step['jobStepId'])
@@ -688,40 +802,72 @@ class PatrolFallObserver:
         now = time.monotonic()
         if now < self.health_at:
             return
+        elapsed = now - getattr(self,'health_started',now)
+        samples = getattr(self,'timings',[])
+        if samples and elapsed > 0:
+            # Per-interval measurements, distinct from the LiveKit video frame rate.
+            def percentile(col,p):
+                seq = sorted(sample[col] for sample in samples)
+                return round(seq[max(0, math.ceil(len(seq)*p)-1)] * 1000)
+            logging.info('FALL_AI_TIMING fps=%.2f limit_hz=%s frames=%d rgbd_pairs=%d '
+                         'sample_wait_p95_ms=%d encode_p95_ms=%d request_p50_ms=%d request_p95_ms=%d '
+                         'sample_to_result_p95_ms=%d',
+                         len(samples)/elapsed,self.config['rate_hz'],len(samples),sum(int(s[4]) for s in samples),
+                         percentile(0,.95),percentile(1,.95),percentile(2,.50),percentile(2,.95),percentile(3,.95))
+        self.timings=[]
+        self.health_started=now
         self.health_at = now + 30.
         count = self.monitor_counts
         observation_gates = self.observation.diagnostics() if getattr(self, 'observation', None) else {}
         logging.info('FALL_MONITOR_HEALTH submitted=%d ok=%d failed=%d no_frame=%d dropped=%d '
                      'last_ms=%d algorithm=%s preview_error=%s depth=%s people=%s tracked=%s '
-                     'suspected=%s overlay_sent=%d overlay_rejected=%d location_reason=%s location_metrics=%s '
+                     'suspected=%s overlay_sent=%d overlay_rejected=%d overlay_joints=%d location_reason=%s location_metrics=%s '
                      'observation_gates=%s',
                      count['submitted'], count['ok'], count['failed'], count['no_frame'], count['dropped'],
                      self.last_provider_ms, self.last_provider_algorithm,
                      getattr(preview, 'error', None), self.config.get('depth') is not None,
                      self.last_people,self.last_tracked,self.last_suspected,
-                     self.overlay_published,self.overlay_rejected,self.location_reason,
+                     self.overlay_published,self.overlay_rejected,getattr(self,'overlay_joint_count',0),self.location_reason,
                      json.dumps(getattr(self,'location_diagnostics',{}),separators=(',',':')),
                      json.dumps(observation_gates,sort_keys=True,separators=(',',':')))
+
+    async def send_alert(self, event, key, event_revision, enrichments):
+        receipt = await asyncio.to_thread(self.be.request, '/api/v1/pi/fall-events', event, timeout=2.)
+        # Bind the receipt while the next inference is in flight. That
+        # frame may already contain the first usable stationary depth.
+        enrichments.accepted(event, receipt, key, event_revision)
+        self.queue_fall_prompt(event, receipt)
 
     async def monitor(self, worker):
         """Shared inference; only BE's scoped lease may suspend a patrol MOVE."""
         self.monitor_worker = worker
         session = self.monitoring_session
         permitted = False
-        capture = Capture(self, lambda: permitted)
+        capture = Capture(self, lambda: permitted, latest=True)
         memory_ok = True
         next_memory = next_sample = 0.
         cooldowns = {}
+        enrichments = PendingLocations()
+        ken = KenFloorReview()
+        pending_revision = None
         pending_key = None
         revision = object()
         first_frame_after = time.monotonic()
         pending = None
+        sending = None
         pending_deadline = next_report = 0.
         report_attempts, report_error = 0, 'NONE'
         try:
             await capture.set_enabled(True)
             while True:
-                await asyncio.sleep(.05)
+                # A completed inference may already have consumed the entire
+                # sampling period. Yield once, without adding a fixed 50 ms.
+                wait = next_sample - time.monotonic()
+                if not permitted or (self.work is not None and not self.work.done()):
+                    wait = .05
+                if pending is not None and sending is None and time.monotonic() >= next_report:
+                    wait = min(wait,.01)
+                await asyncio.sleep(max(0.,min(.05,wait)))
                 now = time.monotonic()
                 self.monitor_health(capture.preview)
                 if now >= next_memory:
@@ -738,22 +884,25 @@ class PatrolFallObserver:
                 permitted = (worker.connection_ready and not worker.shutting_down and not worker.session_fault
                              and memory_ok and not priority and not checkpoint)
                 if pending is not None:
-                    if now >= pending_deadline:
+                    if sending is None and now >= pending_deadline:
                         logging.warning('FALL_MONITOR_REPORT_EXPIRED event=%s attempts=%d last_code=%s',
                                         pending['eventId'], report_attempts, report_error)
                         self.observation.report_finished(pending.get('observationId'), False)
                         pending = None
                         if pending_key is not None:cooldowns[pending_key] = now + 2.
-                    elif worker.connection_ready and now >= next_report:
+                    elif sending is None and worker.connection_ready and now >= next_report:
                         report_attempts += 1
+                        sending=asyncio.create_task(self.send_alert(pending,pending_key,pending_revision,enrichments))
+                    if sending is not None and sending.done():
+                        finished,sending=sending,None
                         try:
-                            await asyncio.to_thread(self.be.request, '/api/v1/pi/fall-events', pending, timeout=2.)
+                            finished.result()
                             logging.warning('FALL_MONITOR_REVIEW_REQUESTED event=%s kind=%s attempts=%d',
                                             pending['eventId'], pending['detectionKind'], report_attempts)
                             self.observation.report_finished(pending.get('observationId'), True)
                             pending = None
                             if pending_key is not None:cooldowns[pending_key] = time.monotonic() + self.config['cooldown_sec']
-                        except (StepError, OSError, ValueError) as error:
+                        except (StepError, OSError, ValueError, http.client.HTTPException) as error:
                             # Only internal codes and local evidence flags: never
                             # log an HTTP response body, token or exception text.
                             code = provider_error_code(error)
@@ -765,6 +914,7 @@ class PatrolFallObserver:
                                             getattr(self, 'location_reason', 'UNKNOWN'))
                             next_report = time.monotonic() + 2.
                 if not permitted:
+                    ken.reset()
                     self.display_overlay(status='PAUSED')
                     self.state('MEMORY_PRESSURE' if not memory_ok else 'YIELD' if priority or checkpoint else
                                'WAIT_CONNECTION')
@@ -787,28 +937,44 @@ class PatrolFallObserver:
                     continue
                 moving = self.camera_moving()
                 pair = capture.depth.for_rgb(header, sample[1], sample[2]) if capture.depth is not None else None
-                if capture.depth is not None and pair is None:
-                    await asyncio.sleep(.035)
-                    pair = capture.depth.for_rgb(header, sample[1], sample[2])
                 started = time.monotonic()
                 self.monitor_counts['submitted'] += 1
                 try:
                     token = read_token(self.config['token_file'])
 
-                    def evaluate():
+                    def evaluate(sample=sample, session=session, token=token, moving=moving):
+                        encoding=time.monotonic()
                         frame = encode_jpeg(sample, self.camera)
                         if frame is None:
-                            return None, None
-                        return self.analyze(frame['jpeg'], session, token, frame['captured_at'], moving), (frame['width'], frame['height'])
+                            return None, None, None
+                        sent=time.monotonic()
+                        answer=self.analyze(frame['jpeg'], session, token, frame['captured_at'], moving)
+                        return answer, (frame['width'], frame['height']), (sent-encoding,time.monotonic()-sent)
 
                     self.work = asyncio.create_task(asyncio.to_thread(evaluate))
                     self.work.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
-                    result, size = await asyncio.wait_for(asyncio.shield(self.work),
-                                                         self.config.get('request_timeout_sec', 1.5) + .5)
+                    if capture.depth is not None and pair is None:
+                        # Overlap late depth delivery with upload/inference. Keep
+                        # the same RGB header, registration and 40 ms skew limit.
+                        await asyncio.sleep(.035)
+                        pair = capture.depth.for_rgb(header, sample[1], sample[2])
+                    result, size, timing = await asyncio.wait_for(asyncio.shield(self.work),
+                                                                 self.config.get('request_timeout_sec', 1.5) + .5)
                     if result is None:
                         self.monitor_counts['dropped'] += 1
                         continue
                     self.provider_outcome(started, result=result)
+                    if hasattr(self,'timings') and len(self.timings)<200:
+                        self.timings.append((started-sample[-1],*timing,time.monotonic()-sample[-1],pair is not None))
+                    self.range_overlay(result,pair,size)
+                    # Keep the provider's original tracks and evidence for zone checks.
+                    zone_result = result
+                    result,estimate,cluster_candidate = self.ken_review(
+                        ken,result,pair,size,sample[-2],session,live,moving)
+                    try:
+                        enrichments.observe(self,result,pair,size,sample[-2],session,live,moving,estimate=estimate)
+                    except (StepError,ValueError,TypeError,ArithmeticError,KeyError,AttributeError) as error:
+                        logging.info('FALL_LOCATION_SAMPLE_SKIPPED code=%s',getattr(error,'code',type(error).__name__))
                     self.display_overlay(result)
                     # No depth/TF/localization prerequisite for a short observation
                     # request. Full incident evidence remains below, separately.
@@ -819,13 +985,16 @@ class PatrolFallObserver:
                             and active.get('params', {}).get('mode') == 'PATROL'
                             and self.observation.next_candidate <= time.monotonic() <= sample[-1] + 1.5):
                         candidate = self.moving_floor_observation(result, pair, size, sample[-1], session)
+                        if candidate is None:
+                            candidate = cluster_candidate
                         if candidate is not None:
                             observation_result = {**result, 'observation_candidate': candidate}
                     else:
                         self.last_moving_floor = None
-                    self.observation.offer(worker, observation_result, sample[-2], sample[-1], session)
+                    self.observation.offer(worker, observation_result, sample[-2], sample[-1], session,
+                                           depth_candidate=cluster_candidate)
                     if self.restricted_enabled and time.monotonic()-sample[-1]<=1.5:
-                        try:self.restricted.update(worker,result,pair,size,sample[-2],live)
+                        try:self.restricted.update(worker,zone_result,pair,size,sample[-2],live)
                         except (StepError,ValueError,TypeError) as error:
                             if time.monotonic()>=self.restricted.warning_at:
                                 logging.info('RESTRICTED_OBSERVATION_UNAVAILABLE code=%s',getattr(error,'code',type(error).__name__))
@@ -851,10 +1020,13 @@ class PatrolFallObserver:
                             logging.info('FALL_MONITOR_GROUND_UNAVAILABLE reason=%s',self.location_reason)
                             self.ground_warning_at=time.monotonic()+15.
                         continue
-                    if result.get('_depth_only_candidate'):self.display_overlay(result)
+                    if result.get('_depth_only_candidate') or position or getattr(self,'patient_location_estimate',None):
+                        self.display_overlay(result)
                     # Staff review remains possible if the map revision changes
                     # between taking this frame and committing the BE event.
-                    visual_review = self.visual_floor_review(result, None, moving or self.camera_moving())
+                    cluster = self.report_cluster(estimate,report_key,live,moving,result,position)
+                    visual_review = position is None and (cluster is not None or self.visual_floor_review(
+                        result, None, moving or self.camera_moving()))
                     if not self.ground_valid(result, position) and not (position is None and visual_review):
                         if time.monotonic() >= self.ground_warning_at:
                             logging.info('%s reason=%s floor_height_m=%s depth_enabled=%s visual_review_eligible=%s',
@@ -871,16 +1043,26 @@ class PatrolFallObserver:
                     observation_id=self.observation.report_id(result, sample[-1])
                     if observation_id is not None:pending['observationId']=observation_id
                     pending_key=report_key
+                    pending_revision=live if live else (revision if isinstance(revision,tuple) else None)
+                    if (report_key and 0 <= report_key[2] <= 2147483647 and pending_revision
+                            and is_ken(result,match(result,dict(tracking_revision=report_key[1],track_id=report_key[2])))):
+                        pending.update(trackId=report_key[2],trackingRevision=report_key[1])
                     if position is not None:
                         pending['patientLocation'] = position
                     if visual_review:
                         pending['visualReview'] = True
-                        if self.patient_location_estimate is not None:
+                        if cluster and 'trackId' in pending:
+                            pending['patientLocationEstimate']=cluster.location
+                            pending['estimateMethod']=cluster.method
+                            logging.info('KEN_FLOOR_ESTIMATE event=%s method=%s range_m=%.3f',
+                                         pending['eventId'],cluster.method,cluster.location['rangeM'])
+                        elif self.patient_location_estimate is not None:
                             pending['patientLocationEstimate'] = self.patient_location_estimate
                     logging.info('FALL_MONITOR_REPORT_QUEUED event=%s kind=%s visual_review=%s '
-                                 'rgbd_position_submitted=%s rgbd_estimate_submitted=%s location_reason=%s',
+                                 'rgbd_position_submitted=%s rgbd_estimate_submitted=%s location_reason=%s alternate_joints=%s',
                                  pending['eventId'], pending['detectionKind'], visual_review, position is not None,
-                                 'patientLocationEstimate' in pending, self.location_reason)
+                                 'patientLocationEstimate' in pending, self.location_reason,
+                                 getattr(self,'location_diagnostics',{}).get('fallback_joints'))
                     pending_deadline, next_report = time.monotonic() + 10., 0.
                     report_attempts, report_error = 0, 'NONE'
                 except (StepError, OSError, ValueError, http.client.HTTPException, asyncio.TimeoutError) as error:
@@ -890,8 +1072,11 @@ class PatrolFallObserver:
                     await asyncio.sleep(1.)
         finally:
             permitted = False
+            if sending is not None:
+                await asyncio.gather(sending,return_exceptions=True)
             if self.monitor_worker is worker:
                 self.monitor_worker = None
+            await enrichments.close()
             await self.restricted.close()
             await self.observation.close()
             self.display_overlay(status='PAUSED')

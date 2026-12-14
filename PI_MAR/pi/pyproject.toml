@@ -16,3 +16,6 @@ mediassist-gate = "mediassist.safety_node:main"
 
 [tool.setuptools.packages.find]
 include = ["mediassist*"]
+
+[tool.setuptools.package-data]
+mediassist = ["sos_audio/*.wav"]

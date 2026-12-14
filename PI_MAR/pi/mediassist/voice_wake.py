@@ -1,7 +1,7 @@
 """Speech/noise gating for wake capture; bounded RAM, no audio files."""
 import array
 import asyncio
-from collections import deque
+from collections import Counter, deque
 import logging
 import math
 import shutil
@@ -36,6 +36,51 @@ class PcmConditioner:
             samples[index]=max(-32768,min(32767,round(filtered)))
         if sys.byteorder!='little':samples.byteswap()
         return samples.tobytes()
+
+
+class PatrolNoiseFilter:
+    """Attenuate persistent low-frequency tones in the local patrol decoder only.
+
+    30 ms windows overlap by half. No microphone recording is retained.
+    Keep the original frame unless a stable, loud, narrow peak is present.
+    """
+    def __init__(self):
+        import numpy as np
+        self.np = np
+        self.hop = FRAME_BYTES // 4
+        self.window = np.sqrt(np.hanning(2*self.hop + 1)[:-1])
+        self.clear()
+
+    def clear(self):
+        self.tail = self.np.zeros(self.hop)
+        self.overlap = self.np.zeros(self.hop)
+        self.history = deque(maxlen=50)
+        self.floor = None
+        self.count = 0
+
+    def process(self, frame):
+        np = self.np
+        samples = np.frombuffer(frame, dtype='<i2').astype(float)
+        output = []
+        for part in (samples[:self.hop], samples[self.hop:]):
+            spectrum = np.fft.rfft(np.concatenate((self.tail,part))*self.window)
+            self.tail = part
+            power = np.abs(spectrum)
+            self.history.append(power)
+            if self.count%8 == 0 and len(self.history) >= 32:
+                # Estimate a persistent component over the last 0.5–0.75 s.
+                floor = np.partition(np.stack(self.history),10,axis=0)[10]
+                peak = floor[2:14].max()
+                self.floor = floor if peak > 20000 and peak > 8*np.median(floor[2:]) else None
+            self.count += 1
+            if self.floor is not None:
+                spectrum *= np.clip(1.-1.8*self.floor/np.maximum(1.,power),.04,1.)
+            data = np.fft.irfft(spectrum)*self.window
+            output.append(data[:self.hop]+self.overlap)
+            self.overlap = data[self.hop:]
+        if self.floor is None:
+            return frame
+        return np.clip(np.concatenate(output),-32768,32767).astype('<i2').tobytes()
 
 
 class WakeSegmenter:
@@ -254,14 +299,29 @@ async def wait_phrase(player,ai,settings,segmenter=None,*,sos=False,confirmation
         raise StepError('VOICE_SOS_CONFIRMATION_UNAVAILABLE')
     clips=asyncio.Queue(maxsize=2)
     blocks=asyncio.Queue(maxsize=4)
+    decisions=Counter()
+    noise_filter=None
+    patrol_busy=getattr(segmenter,'patrol_busy',None)
+    if (detector is not None and detector.name=='vosk' and not sos and not confirmation
+            and patrol_busy is not None and settings.get('patrol_noise_filter',True) is True):
+        try:
+            noise_filter=await asyncio.to_thread(PatrolNoiseFilter)
+        except ImportError:
+            logging.info('VOICE_WAKE_PATROL_FILTER unavailable=numpy')
     second_opinion=settings.get('server_second_opinion', True)
     if type(second_opinion) is not bool:
         raise StepError('VOICE_WAKE_CONFIG_INVALID', 'server_second_opinion')
     if not confirmation:
         print(f'VOICE_WAKE_LISTENING: {phrase}', flush=True)
-        logging.info('VOICE_WAKE_ENGINE engine=%s', detector.name if detector else 'server')
+        logging.info('VOICE_WAKE_ENGINE engine=%s sos_wake=%s server_second_opinion=%s',
+                     detector.name if detector else 'server', bool(sos and detector and detector.name=='vosk'),
+                     second_opinion)
+        if sos and (detector is None or detector.name != 'vosk'):
+            logging.warning('VOICE_SOS_WAKE_UNAVAILABLE engine=%s reason=LOCAL_VOSK_REQUIRED',
+                            detector.name if detector else 'server')
 
     async def capture():
+        nonlocal noise_filter
         from .voice_chat import stop_process
         async with player.lock:
             proc=await asyncio.create_subprocess_exec(recorder,'-q','-D',audio_device(player.cfg),'-t','raw',
@@ -271,14 +331,32 @@ async def wait_phrase(player,ai,settings,segmenter=None,*,sos=False,confirmation
                 pending = bytearray()
                 voiced = deque(maxlen=50)
                 sequence = 0
+                filtering=False
+                poll_at=0.
                 while True:
                     frame=await read_wake_frame(proc.stdout)
                     pcm=segmenter.push(frame)
                     if detector is not None:
                         voiced.append(segmenter.active_frame)
-                        pending.extend(segmenter.conditioned_frame)
-                        ended = ((sos or confirmation) and detector.name=='vosk'
-                                 and segmenter.utterance_ended)
+                        audio=segmenter.conditioned_frame
+                        if noise_filter is not None:
+                            if time.monotonic()>=poll_at:
+                                busy=bool(patrol_busy())
+                                if busy!=filtering:
+                                    noise_filter.clear()
+                                    logging.info('VOICE_WAKE_PATROL_FILTER armed=%s',busy)
+                                filtering=busy
+                                poll_at=time.monotonic()+.24
+                            if filtering:
+                                try:
+                                    audio=noise_filter.process(audio)
+                                    if noise_filter.floor is not None:decisions['FILTERED_FRAMES']+=1
+                                except Exception as error:
+                                    logging.warning('VOICE_WAKE_PATROL_FILTER bypass=%s',type(error).__name__)
+                                    noise_filter=None
+                        pending.extend(audio)
+                        # Flush the last short block even when only M A is armed.
+                        ended = detector.name=='vosk' and segmenter.utterance_ended
                         if ended or len(pending) >= detector.block_bytes:
                             size = len(pending) if ended else detector.block_bytes
                             block = bytes(pending[:size])
@@ -299,18 +377,29 @@ async def wait_phrase(player,ai,settings,segmenter=None,*,sos=False,confirmation
     async def local_wake():
         nonlocal detector
         last_sequence = 0
+        reported = time.monotonic()
         try:
             while True:
                 captured, sequence, block, has_speech, ended = await blocks.get()
                 if sequence != last_sequence + 1:
+                    if last_sequence!=-1:decisions['QUEUE_GAP']+=1
                     await asyncio.to_thread(detector.reset)
                 last_sequence = sequence
                 if time.monotonic() - captured > .5:
+                    decisions['STALE_BLOCK']+=1
                     last_sequence = -1
                     continue
                 matched = (await asyncio.to_thread(detector.detect, block, end_of_speech=True) if ended
                            else await asyncio.to_thread(detector.detect, block))
                 age = time.monotonic() - captured
+                reason=getattr(detector,'decision',None)
+                if reason:decisions[reason]+=1
+                if matched and not has_speech:decisions['VAD_REJECT']+=1
+                if matched and age>.5:decisions['LATE_MATCH']+=1
+                if decisions and time.monotonic()-reported>=30.:
+                    logging.info('VOICE_WAKE_LOCAL_STATS engine=%s counts=%s',detector.name,dict(decisions))
+                    reported=time.monotonic()
+                    decisions.clear()
                 if matched and has_speech and age <= .5:
                     trigger = matched if isinstance(matched,VoiceTrigger) else VoiceTrigger.CHAT
                     if trigger is VoiceTrigger.CHAT:
@@ -331,7 +420,9 @@ async def wait_phrase(player,ai,settings,segmenter=None,*,sos=False,confirmation
         while True:
             captured,request_id,pcm=await clips.get()
             if detector is not None:
-                await asyncio.sleep(.24)  # Give the streaming decoder first use of the end of the phrase.
+                # M A has already flushed its final block. Keep the longer grace
+                # for opt-in SOS, where an emergency takes precedence over chat.
+                await asyncio.sleep(.09 if detector.name=='vosk' and not sos else .24)
             queued_ms=round((time.monotonic()-captured)*1000)
             if queued_ms>max_age*1000:
                 logging.info('VOICE_WAKE_DROPPED request_id=%s reason=STALE queued_ms=%d',request_id,queued_ms)
@@ -351,6 +442,8 @@ async def wait_phrase(player,ai,settings,segmenter=None,*,sos=False,confirmation
                 logging.info('VOICE_WAKE_PIPELINE request_id=%s queued_ms=%d roundtrip_ms=%d candidate_ms=%d',
                              request_id,queued_ms,round((time.monotonic()-started)*1000),round(len(pcm)/32))
                 if matched and time.monotonic()-captured <= max_age:
+                    logging.info('VOICE_WAKE_SOURCE server local=%s recent_counts=%s',
+                                 detector.name if detector else 'unavailable',dict(decisions))
                     return VoiceTrigger.CHAT
             finally:del pcm
 

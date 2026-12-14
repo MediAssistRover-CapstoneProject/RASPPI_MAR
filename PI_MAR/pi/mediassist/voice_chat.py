@@ -495,6 +495,7 @@ async def listen(player,start_timeout=8,max_seconds=15):
                 await player.process([output,'-q','-D',device,'-t','wav'], recording_cue())
                 await asyncio.sleep(.10)
                 armed.set()
+                logging.info('VOICE_MIC_READY')
                 print('VOICE_LISTENING: nói sau tiếng bíp.',flush=True)
                 pcm=await recording
             finally:

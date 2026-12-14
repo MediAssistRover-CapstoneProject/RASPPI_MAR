@@ -15,6 +15,50 @@ from .media_client import MediaClient
 OPEN={'CONNECTING','ACTIVE','RECONNECTING'}
 
 
+def sos_notice(snapshot):
+    """Only a server decision can turn ringing into an unanswered call."""
+    session = snapshot.get('session') or {}
+    if session.get('mode') == 'ASSIST' and session.get('state') in OPEN:
+        return None
+    status = snapshot.get('sosStatus')
+    if isinstance(status, dict):
+        phase = status.get('phase')
+        # A late acknowledgment does not change the terminal media state.
+        # Prefer the newer fact, but never announce acceptance from ACTIVE alone.
+        if phase != 'CLOSED' and status.get('acknowledgedAt'):
+            try:
+                acknowledged = parse_time(status['acknowledgedAt'])
+                ended = parse_time(status['endedAt']) if status.get('endedAt') else None
+                if (ended is None or acknowledged > ended) and -5 <= time.time() - acknowledged <= 45:
+                    phase = 'ACKNOWLEDGED'
+                elif phase == 'ACKNOWLEDGED':
+                    return None
+            except ValueError:
+                return None
+        if phase not in ('WAITING', 'ACKNOWLEDGED', 'NO_RESPONDER', 'NO_ANSWER', 'DECLINED', 'UNAVAILABLE'):
+            return None
+        if status.get('incidentType') not in ('SOS', 'AI_SUSPECTED_FALL'):
+            return None
+        incident, sid = status.get('incidentId'), status.get('sessionId')
+        fall = (status['incidentType'] == 'AI_SUSPECTED_FALL' or
+                (status.get('mode') == 'MONITOR' and phase in ('NO_ANSWER', 'UNAVAILABLE')))
+        if phase == 'WAITING' and (not snapshot.get('enabled') or not sid
+                or session.get('state') != 'RINGING' or session.get('sessionId') != sid
+                or session.get('incidentId') != incident):
+            return None
+    elif ('sosStatus' not in snapshot and snapshot.get('enabled') and session.get('state') == 'RINGING'
+          and session.get('mode') == 'ASSIST'):
+        # Pre-upgrade BE: no terminal reason is available.
+        incident, sid = session.get('incidentId'), session.get('sessionId')
+        phase, fall = 'WAITING', False
+    else:
+        return None
+    try:
+        return str(UUID(str(incident))), fall, phase, str(UUID(str(sid))) if sid else None
+    except ValueError:
+        return None
+
+
 def audio_index(devices,selection):
     if isinstance(selection,int):
         if any(d['index']==selection for d in devices):return selection
@@ -67,6 +111,7 @@ class CameraSource:
         self.node.create_subscription(String,'/mediassist/safety_state',self.safety_seen,10)
         self.node.create_subscription(Odometry,hardware['ros']['odom'],self.odom_seen,qos_profile_sensor_data)
         self.overlay_lock=threading.Lock();self.overlay=None;self.overlay_revision=0
+        self.overlay_waiter=None
         self.node.create_subscription(String,OVERLAY_TOPIC,self.overlay_seen,1)
         self.camera_settings = dict(worker['mapping']['camera'], sample_every_frame=True, source_max_age_sec=.75)
         self.preview = None
@@ -116,6 +161,11 @@ class CameraSource:
             value=overlay_value(json.loads(msg.data))
             with self.overlay_lock:
                 self.overlay=value;self.overlay_revision+=1
+                waiter,self.overlay_waiter=self.overlay_waiter,None
+            if waiter is not None:
+                # The ROS executor runs outside the LiveKit event loop.
+                try:waiter[0].call_soon_threadsafe(waiter[1].set)
+                except RuntimeError:pass  # room/event loop already closed
         except (ValueError,TypeError,KeyError) as error:
             if time.monotonic()>=getattr(self,'overlay_error_at',0.):
                 detail=str(error)
@@ -125,6 +175,21 @@ class CameraSource:
 
     def latest_overlay(self):
         with self.overlay_lock:return self.overlay_revision,self.overlay
+
+    async def next_overlay(self, previous):
+        # Subscribe and check under the same lock so a frame cannot arrive
+        # between the check and sleep. One waiter per active room, no FIFO.
+        waiter=(asyncio.get_running_loop(),asyncio.Event())
+        with self.overlay_lock:
+            if self.overlay_revision!=previous and self.overlay is not None:
+                return self.overlay_revision,self.overlay
+            self.overlay_waiter=waiter
+        try:
+            await waiter[1].wait()
+            return self.latest_overlay()
+        finally:
+            with self.overlay_lock:
+                if self.overlay_waiter is waiter:self.overlay_waiter=None
 
     def odom_seen(self,msg):
         v=msg.twist.twist;self.odom=(v.linear.x,v.linear.y,v.angular.z);self.odom_at=time.monotonic()
@@ -168,15 +233,72 @@ class Bridge:
     def __init__(self,worker,hardware):
         self.worker=worker;self.options=configuration(worker);self.client=MediaClient(worker)
         self.source=CameraSource(worker,hardware);self.queue=asyncio.Queue(maxsize=1);self.call=None;self.current_id=None
+        self.prompt = self.prompt_key = None
+
+    async def sync_prompt(self, snapshot):
+        key = sos_notice(snapshot)
+        status = snapshot.get('sosStatus') or {}
+        # A WAIT may be playing in another process. Cancel it even for a
+        # video-only review, which does not take the ASSIST microphone lock.
+        stop_id = None
+        if status.get('phase') in ('CONNECTING', 'ACTIVE', 'RECONNECTING', 'ENDED', 'CLOSED'):
+            stop_id = status.get('incidentId')
+        elif snapshot and self.prompt_key and self.prompt_key[2] == 'WAITING' and key is None:
+            stop_id = self.prompt_key[0]
+        if stop_id and stop_id != getattr(self, 'last_stop_id', None):
+            from .voice_sos import stop_sos_wait
+            await asyncio.to_thread(stop_sos_wait, stop_id)
+            self.last_stop_id = stop_id
+        if key == self.prompt_key:
+            return
+        if self.prompt is not None:
+            self.prompt.cancel()
+            await asyncio.gather(self.prompt, return_exceptions=True)
+            self.prompt = None
+        self.prompt_key = key
+        if key and self.worker.get('speech', {}).get('enabled'):
+            self.prompt = asyncio.create_task(self.play_notice(key, snapshot), name='sos-patient-notice')
+
+    async def play_notice(self, key, snapshot):
+        from .voice_sos import announce_sos_wait
+        incident, fall, phase, sid = key
+        speech = self.worker['speech']
+        try:
+            logging.info('SOS_NOTICE phase=%s fall=%s', phase, fall)
+            await announce_sos_wait(speech, incident, fall=fall, phase=phase, session_id=sid)
+            delay = speech.get('sos_reminder_sec', 20)
+            if phase != 'WAITING' or not delay:
+                return
+            # One reminder at most, even across SSE reconnects. Re-read once
+            # before speaking so a lost event cannot cause false reassurance.
+            session = snapshot['session']
+            due = parse_time(session['createdAt']) + delay
+            deadline = (snapshot.get('sosStatus') or {}).get('ringDeadline')
+            if not deadline or due + 6 >= parse_time(deadline) or due < time.time():
+                return
+            await asyncio.sleep(max(0., due-time.time()))
+            refreshed = await self.client.current()
+            if sos_notice(refreshed) != key:
+                if not self.queue.full():
+                    self.queue.put_nowait(True)
+                return
+            if time.time() + 6 < parse_time(deadline):
+                await announce_sos_wait(speech, incident, fall=fall, phase='REMINDER', session_id=sid)
+        except Exception as error:
+            logging.warning('SOS_NOTICE_UNAVAILABLE code=%s', getattr(error, 'code', type(error).__name__))
 
     async def overlays(self,room,session):
         """Independent bounded data sender; failures cannot interrupt video/audio."""
-        revision=-1;sequence=0;warning_at=0.;report_at=0.;sent=0
+        revision=-1;sequence=0;warning_at=0.;report_at=0.;sent=0;next_send=0.
         while True:
-            await asyncio.sleep(.25)
-            current,value=self.source.latest_overlay()
+            # A single AI result may be published twice with corrected depth.
+            # Bound bursts without adding 0-250 ms polling jitter to every box.
+            delay=next_send-time.monotonic()
+            if delay>0:await asyncio.sleep(delay)
+            current,value=await self.source.next_overlay(revision)
             if current==revision or value is None:continue
             revision=current
+            next_send=time.monotonic()+.1
             try:
                 # A bridge process may rejoin the same room without a browser reload.
                 sequence=max(sequence+1,int(time.time()*1000))
@@ -206,22 +328,13 @@ class Bridge:
                 try:
                     # Treat SSE as a wake-up. Read current committed state once, avoiding snapshot/event races.
                     current=await self.client.current();session=current.get('session') if current.get('enabled') else None
-                    if (session and session.get('state') == 'RINGING' and session.get('mode') == 'ASSIST'
-                            and session.get('incidentId')):
-                        ringing = ('RINGING', session['sessionId'])
-                        if self.current_id == ringing:
-                            continue
-                        if self.call is not None:
-                            self.call.cancel()
-                            await asyncio.gather(self.call, return_exceptions=True)
-                        from .voice_sos import announce_sos_wait
-                        self.current_id = ringing
-                        self.call = asyncio.create_task(announce_sos_wait(self.worker.get('speech', {}), session['incidentId']))
-                        continue
                     target=session.get('sessionId') if session and session.get('state') in OPEN else None
-                    if target==self.current_id and self.call is not None and not self.call.done():continue
+                    if target==self.current_id and self.call is not None and not self.call.done():
+                        await self.sync_prompt(current)
+                        continue
                     if self.call is not None:
                         self.call.cancel();await asyncio.gather(self.call,return_exceptions=True);self.call=None
+                    await self.sync_prompt(current)
                     self.current_id=target
                     if target:
                         UUID(target)
@@ -232,6 +345,7 @@ class Bridge:
                     await asyncio.sleep(2)
                     if not self.queue.full():self.queue.put_nowait(True)
         finally:
+            await self.sync_prompt({})
             if self.call is not None:self.call.cancel();await asyncio.gather(self.call,return_exceptions=True)
             self.client.close();await asyncio.to_thread(listener.join,3);self.source.close()
 
@@ -362,16 +476,23 @@ class Bridge:
 
 
 def parse_time(value):
-    from datetime import datetime
-    return datetime.fromisoformat(value.replace('Z','+00:00')).timestamp()
+    from .contracts import parse_timestamp
+    return parse_timestamp(value).timestamp()
 
 
 async def main_async(args):
     use_media_packages()
     from .media_runtime import bridge_lock
+    from .sos_phrases import recording_path, recordings
     from .worker_config import load
     worker,hardware=load(args.config)
     if not configuration(worker)['enabled']:raise RuntimeError('MEDIA_DISABLED')
+    speech = worker.get('speech', {})
+    clips = [recording_path(phase, fall) for phase, fall in recordings()]
+    available = sum(clip.is_file() for clip in clips)
+    log = logging.info if speech.get('enabled') and available == len(clips) else logging.warning
+    log('SOS_AUDIO_CONFIG enabled=%s wav=%d/%d reminder_sec=%s', speech.get('enabled', False),
+        available, len(clips), speech.get('sos_reminder_sec', 20))
     with bridge_lock():
         bridge=Bridge(worker,hardware);task=asyncio.create_task(bridge.run());loop=asyncio.get_running_loop()
         for sig in (signal.SIGINT,signal.SIGTERM):loop.add_signal_handler(sig,task.cancel)

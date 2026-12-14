@@ -36,7 +36,7 @@ def overlay_joints(detection):
     return [joints[index] for index in sorted(joints)]
 
 
-def overlay_value(value, now=None):
+def overlay_value(value, now=None, *, algorithm=None):
     """Bound optional display metadata; it never authorizes motion or an alert."""
     if not isinstance(value,dict) or value.get('status') not in ('OK','PAUSED','DEGRADED'):
         raise ValueError('INVALID_OVERLAY_STATUS')
@@ -50,6 +50,11 @@ def overlay_value(value, now=None):
     if any(type(n) is not int or not 32<=n<=640 for n in (width,height)):raise ValueError('INVALID_OVERLAY_SIZE')
     raw=value.get('detections')
     if not isinstance(raw,list) or len(raw)>8:raise ValueError('INVALID_OVERLAY_DETECTIONS')
+    # The original Ken-first service did not send a subject. An explicit
+    # empty fallback reason means the Ken pass supplied every box. Never
+    # infer Ken from a Base-only detection or merely from the model name.
+    ken_only = (algorithm == 'yolov8n-pose-ken-fall-v2-base-fallback'
+                and value.get('base_fallback_reason') == '')
     boxes=[]
     for detection in raw:
         if not isinstance(detection,dict):raise ValueError('INVALID_OVERLAY_BOX')
@@ -68,8 +73,26 @@ def overlay_value(value, now=None):
         if right<=left or bottom<=top:continue
         clean = dict(track_id=track,bbox=[left,top,round(right-left,4),round(bottom-top,4)],
                      confidence=round(confidence,3),state=detection['state'])
-        if detection.get('subject') == 'DOLL':
+        source = detection.get('pose_source')
+        if (detection.get('subject') == 'DOLL' or
+                (detection.get('subject') is None and
+                 (source in ('KEN', 'BASE_MATCHED_KEN') or (source is None and ken_only)))):
             clean['subject'] = 'DOLL'
+        # Optional display-only RGB-D hints from the same frame. A range by
+        # itself is never evidence of a location in the navigation map.
+        quality = detection.get('range_quality')
+        depth = detection.get('depth_m')
+        if quality in ('MEASURED', 'ESTIMATED') and type(depth) in (int, float) and .2 <= depth <= 4.:
+            clean.update(depth_m=round(depth, 3), range_quality=quality)
+        elif 'range_quality' in detection or 'depth_m' in detection:
+            clean['range_quality'] = 'UNAVAILABLE'
+        map_quality = detection.get('map_quality')
+        if map_quality in ('VERIFIED', 'ESTIMATED', 'UNAVAILABLE'):
+            clean['map_quality'] = map_quality if 'depth_m' in clean else 'UNAVAILABLE'
+        if (clean.get('subject') == 'DOLL' and clean.get('map_quality') == 'ESTIMATED'
+                and clean.get('range_quality') == 'ESTIMATED'
+                and detection.get('estimate_method') in ('KEN_JOINT_CLUSTER','KEN_BOX_CLUSTER')):
+            clean['estimate_method'] = detection['estimate_method']
         joints = overlay_joints(detection)
         if joints:
             clean['joints'] = joints
@@ -116,6 +139,48 @@ def bridge_lock():
         except BlockingIOError:raise RuntimeError('MEDIA_ALREADY_RUNNING') from None
         yield
     finally:os.close(fd)
+
+
+@contextmanager
+def yield_wake_for_prompt():
+    """Signal a short patient announcement without claiming the LiveKit reservation."""
+    if os.name != 'posix':
+        yield
+        return
+    import fcntl
+    fd = os.open('/dev/shm/mar-sos-prompt-' + str(os.getuid()) + '.lock',
+                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise OSError('SOS_PROMPT_LOCK_OWNER_MISMATCH')
+        # Multiple prompt sources may wait for AudioLock. The last one to
+        # finish (or exit unexpectedly) releases the wake listener.
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
+def sos_prompt_active():
+    if os.name != 'posix':
+        return False
+    import fcntl
+    try:
+        fd = os.open('/dev/shm/mar-sos-prompt-' + str(os.getuid()) + '.lock',
+                     os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                return False
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def audio_reserved():

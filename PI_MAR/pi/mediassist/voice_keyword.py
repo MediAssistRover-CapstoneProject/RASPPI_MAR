@@ -73,6 +73,7 @@ class VietnameseWake:
         grammar = json.dumps([*triggers, *alternatives, '[unk]'], ensure_ascii=False)
         self.rec = KaldiRecognizer(model, 16000, grammar)
         self.rec.SetWords(True)
+        self.decision = None
         self.streak = 0
         self.last = ""
 
@@ -82,6 +83,7 @@ class VietnameseWake:
         self.last = ""
 
     def detect(self, block, *, end_of_speech=False):
+        self.decision = None
         if self.rec.AcceptWaveform(block):
             result = json.loads(self.rec.Result())
         elif end_of_speech:
@@ -104,10 +106,20 @@ class VietnameseWake:
         phrase = result.get("text", "")
         words = result.get("result", [])
         trigger = self.triggers.get(phrase)
-        if trigger is None or [word.get('word') for word in words] != phrase.split():
+        if trigger is None:
+            self.decision = 'NO_PHRASE_MATCH' if phrase else 'EMPTY'
+            return None
+        if [word.get('word') for word in words] != phrase.split():
+            self.decision = 'WORD_ALIGNMENT'
             return None
         if trigger is VoiceTrigger.CHAT:
-            return trigger if words[0].get('conf', 0) >= .80 and words[1].get('conf', 0) >= .60 else None
+            if not words[0].get('conf', 0) >= .80:
+                self.decision = 'LOW_FIRST_WORD'
+                return None
+            if not words[1].get('conf', 0) >= .60:
+                self.decision = 'LOW_SECOND_WORD'
+                return None
+            return trigger
         # A partial SOS hypothesis can still be part of a question or a negation.
         if phrase in _DIRECT_SOS:
             # Require a confident emergency keyword even when a soft pronoun

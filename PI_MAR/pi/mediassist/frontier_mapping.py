@@ -9,7 +9,10 @@ import math
 def excluded_goal(x,y,goals):
     # A reached viewpoint is not a failed route. Keep the larger retry buffer
     # only for failed goals; otherwise a small initial map can lose every goal.
-    return any(math.hypot(x-g[0],y-g[1])<(g[2] if len(g)>2 else .35) for g in goals)
+    for g in goals:
+        if math.hypot(x-g[0], y-g[1]) < (g[2] if len(g)>2 else .35):
+            return True
+    return False
 
 
 def source_signature(snapshot):
@@ -19,8 +22,10 @@ def source_signature(snapshot):
 
 def neighbors(i,w,h,diagonal=False):
     x,y=i%w,i//w
-    for dx,dy in ((1,0),(-1,0),(0,1),(0,-1)):
-        if 0<=x+dx<w and 0<=y+dy<h:yield (y+dy)*w+x+dx
+    if x+1<w:yield i+1
+    if x:yield i-1
+    if y+1<h:yield i+w
+    if y:yield i-w
     if diagonal:
         for dx,dy in ((1,1),(1,-1),(-1,1),(-1,-1)):
             if 0<=x+dx<w and 0<=y+dy<h:yield (y+dy)*w+x+dx
@@ -28,25 +33,47 @@ def neighbors(i,w,h,diagonal=False):
 
 def squared_distances(cells,w,h,boundary=True):
     """Exact Euclidean distances to blocked cell centres, in squared cells, O(w*h)."""
+    far=(w+h+1)**2
     def line(values):
-        n=len(values);sites=[0]*n;cuts=[-math.inf]+[math.inf]*n;k=0
-        for q in range(1,n):
+        # A column without obstacles can never win the horizontal pass.
+        n=len(values);sites=[0]*n;cuts=[-math.inf]+[math.inf]*n;k=-1
+        for q,value in enumerate(values):
+            if value == far:continue
+            if k<0:
+                sites[0]=q;k=0;continue
             previous=sites[k]
-            cross=((values[q]+q*q)-(values[previous]+previous*previous))/(2*(q-previous))
+            cross=((value+q*q)-(values[previous]+previous*previous))/(2*(q-previous))
             while cross<=cuts[k]:
                 k-=1;previous=sites[k]
-                cross=((values[q]+q*q)-(values[previous]+previous*previous))/(2*(q-previous))
+                cross=((value+q*q)-(values[previous]+previous*previous))/(2*(q-previous))
             k+=1;sites[k]=q;cuts[k]=cross;cuts[k+1]=math.inf
+        if k<0:return values
         result=[0]*n;k=0
         for q in range(n):
             while cuts[k+1]<q:k+=1
-            previous=sites[k];result[q]=(q-previous)**2+values[previous]
+            previous=sites[k];delta=q-previous;result[q]=delta*delta+values[previous]
         return result
-    far=(w+h+1)**2
-    distance=[0 if cells[i] or boundary and (i%w in (0,w-1) or i//w in (0,h-1)) else far for i in range(w*h)]
+    # Binary input: two vertical sweeps give exact nearest rows. No floating
+    # point cuts are required for the first axis. Never mutate the raw map.
+    blocked=bytearray(cells)
+    if boundary:
+        blocked[:w]=blocked[-w:]=b'\1'*w
+        blocked[::w]=blocked[w-1::w]=b'\1'*h
+    distance=[far]*(w*h)
+    if not any(blocked):return distance
     for x in range(w):
-        column=line([distance[y*w+x] for y in range(h)])
-        for y,value in enumerate(column):distance[y*w+x]=value
+        last=None
+        for y,i in enumerate(range(x,w*h,w)):
+            if blocked[i]:last=y
+            if last is not None:
+                delta=y-last;distance[i]=delta*delta
+        last=None
+        for y in range(h-1,-1,-1):
+            i=y*w+x
+            if blocked[i]:last=y
+            elif last is not None:
+                delta=last-y
+                if delta*delta<distance[i]:distance[i]=delta*delta
     for y in range(h):distance[y*w:(y+1)*w]=line(distance[y*w:(y+1)*w])
     return distance
 
@@ -72,6 +99,17 @@ def visible(grid,start,end):
         elif tx<ty:ix+=sx;tx+=stepx
         else:iy+=sy;ty+=stepy
     return False
+
+
+def _visible_gain(sight, cells, origin, edge):
+    """Count distinct sampled unknown contacts visible from a candidate pose."""
+    w,h=sight['width'],sight['height']
+    point=(origin%w+.5,origin//w+.5)
+    contacts=set()
+    for i in edge[::max(1,math.ceil(len(edge)/12))]:
+        if visible(sight,point,(i%w+.5,i//w+.5)):
+            contacts.update(j for j in neighbors(i,w,h) if cells[j]==1)
+    return len(contacts)
 
 
 def _refinement_viewpoint(edges, cells, width, height, candidates, cost, baseline, visit_cells):
@@ -139,17 +177,21 @@ def plan(snapshot,pose,cfg):
     seed=int(py)*w+int(px)
     if cells[seed]!=0:return result
     # Raw connectivity defines the room. Unknown outside closed walls is excluded.
-    reached={seed};q=deque([seed]);frontiers=set()
+    # For Nav2 the reachability flood is also the candidate ranking graph.
+    # Keep its parents, never use those raw edges as an actuator path.
+    parents={seed:None};cost={seed:0};q=deque([seed]);frontiers=set()
     while q:
         i=q.popleft();x,y=i%w,i//w
-        adjacent=list(neighbors(i,w,h))
-        if x in (0,w-1) or y in (0,h-1) or any(cells[j]==1 for j in adjacent):frontiers.add(i)
-        for j in adjacent:
-            if cells[j]==0 and j not in reached:reached.add(j);q.append(j)
-    result['reachable_free_area_m2']=round(len(reached)*cell*cell,3)
+        if x in (0,w-1) or y in (0,h-1):frontiers.add(i)
+        for j in neighbors(i,w,h):
+            if cells[j]==1:frontiers.add(i)
+            elif cells[j]==0 and j not in parents:
+                parents[j]=i;cost[j]=cost[i]+1;q.append(j)
+    result['reachable_free_area_m2']=round(len(parents)*cell*cell,3)
     clusters=[];small_edges=[];remaining=set(frontiers)
-    while remaining:
-        i=min(remaining);remaining.remove(i);group=[i];q=deque([i])
+    for i in sorted(frontiers):
+        if i not in remaining:continue
+        remaining.remove(i);group=[i];q=deque([i])
         while q:
             for j in neighbors(q.popleft(),w,h,True):
                 if j in remaining:remaining.remove(j);group.append(j);q.append(j)
@@ -217,20 +259,39 @@ def plan(snapshot,pose,cfg):
         # connect both sides of the temporary cut.
         result['reason'] = 'FRONTIER_CLUSTER_DEFERRED'
         return result
-    parents={seed:None};cost={seed:0};q=deque([seed])
-    while q:
-        i=q.popleft()
-        for j in neighbors(i,w,h):
-            # Nav2 validates the whole route with the actual oriented footprint.
-            # This raw-connectivity path only ranks candidate observation goals;
-            # it must never be forwarded as a direct velocity authorization.
-            if (cells[j]==0 if nav2 else safe[j]) and j not in parents and j not in closed:
-                parents[j]=i;cost[j]=cost[i]+1;q.append(j)
+    if not nav2 or closed:
+        # The reactive controller needs inflated cells. A deferred doorway
+        # requires a fresh flood with that opening removed from the graph.
+        parents={seed:None};cost={seed:0};q=deque([seed])
+        while q:
+            i=q.popleft()
+            for j in neighbors(i,w,h):
+                if (cells[j]==0 if nav2 else safe[j]) and j not in parents and j not in closed:
+                    parents[j]=i;cost[j]=cost[i]+1;q.append(j)
     def approach_heading(i):
         previous=parents[i]
         if previous is None:return pose['yaw_rad']
         gx,gy=world(i);px,py=world(previous)
         return math.atan2(gy-py,gx-px)
+
+    extent={k:v+cfg['stop_margin_m'] for k,v in footprint.items()}
+    # Most candidate headings are grid-aligned. If the padded box enters a
+    # blocked cell even at a face centre, an expensive polygon test will also
+    # reject it. Round inward and only test on the native map. This shortcut
+    # can never approve a goal, even in an empty corridor.
+    offsets=tuple(max(0,math.floor((extent[k]-1e-7)/cell+.5))
+                  for k in ('front','left','rear','right'))
+    def axis_blocked(i,yaw):
+        if stride!=1:return False
+        quarter=(yaw-origin[2])/(math.pi/2)
+        axis=round(quarter)
+        if abs(quarter-axis)>1e-10:return False
+        col,row=i%w,i//w
+        for k,(u,v) in enumerate(((1,0),(0,1),(-1,0),(0,-1))):
+            step=offsets[(k-axis)%4]
+            x,y=col+step*u,row+step*v
+            if not (0<=x<w and 0<=y<h) or cells[y*w+x]:return True
+        return False
 
     def frontier_heading(i,frontier):
         gx,gy=world(i);fx,fy=world(frontier)
@@ -249,10 +310,10 @@ def plan(snapshot,pose,cfg):
         # disc does not fit. Validate the complete padded body on the original
         # observed grid; Nav2 still owns collision checking along the route.
         approach=approach_heading(i);tried=[]
-        extent={k:v+cfg['stop_margin_m'] for k,v in footprint.items()}
         for yaw in (desired,approach,pose['yaw_rad'],approach+math.pi):
             if any(abs(math.atan2(math.sin(yaw-old),math.cos(yaw-old)))<.01 for old in tried):continue
             tried.append(yaw)
+            if axis_blocked(i,yaw):continue
             if body_clear(snapshot,dict(x_m=gx,y_m=gy,yaw_rad=yaw),extent)['clear']:
                 return yaw
         return None
@@ -265,6 +326,12 @@ def plan(snapshot,pose,cfg):
         mean_y=sum(i//w for i in group)/len(group)
         return world(min(group,key=lambda i:((i%w-mean_x)**2+(i//w-mean_y)**2,i)))
 
+    # Only spend rays when there is a choice. Score from observed free floor,
+    # not through walls. Contact count is a proxy for information, never a
+    # clearance test or evidence that any unseen cell has become free.
+    sight = (dict(width=w,height=h,origin=(0.,0.,0.),cell=1.,
+                  safe=bytes(value==0 for value in cells))
+             if nav2 and len(clusters)>1 else None)
     attempted_groups = 0
     for group in sorted(clusters,key=lambda g:(-len(g),min(g))):
         if closed and not any(i in parents for i in group):
@@ -300,7 +367,22 @@ def plan(snapshot,pose,cfg):
             depth+=1
         if goal is not None:
             repeats=sum(math.hypot(anchor[0]-x,anchor[1]-y)<.45 for x,y in cfg.get('_recent_frontiers',()))
-            score=cost[goal]*cell-.05*min(len(group),20)+min(3.,1.2*repeats)
+            if sight:
+                gain=_visible_gain(sight,cells,goal,group)
+                turn=abs(math.remainder(heading-pose['yaw_rad'],math.tau))
+                # Equivalent travel distance for rotating at configured
+                # speed. Bound the bonus to avoid long detours or starvation.
+                rotation=turn*cfg['speed_mps']/max(.1,cfg['angular_rps'])
+                score=(cost[goal]*cell+min(.45,rotation))/(1.+min(gain,12)/12.)
+            else:
+                score=cost[goal]*cell-.05*min(len(group),20)
+            # Close to a running Nav2 destination, prefer previewing another
+            # visible cluster. Keep the old one eligible if it is the only
+            # way through. Selecting a preview does not cancel the action.
+            previous=cfg.get('_arrival_anchor')
+            if previous and math.dist(anchor,previous)<.35:
+                score+=1.2
+            score+=min(3.,1.2*repeats)
             if best is None or score<best[0]:best=(score,goal,source[goal],heading);frontier_anchor=anchor
     # A reachable observation goal takes priority over driving previously
     # mapped floor. Visiting such floor remains a bounded fallback.
@@ -346,8 +428,9 @@ def plan(snapshot,pose,cfg):
             interior={i for i in candidates if distance_to_path[i]*cell>=visit_radius+body_radius}
             minimum_area=max(.08,2*(footprint['front']+footprint['rear'])*(footprint['left']+footprint['right']))
             remaining=set(candidates);nearby=[]
-            while remaining:
-                seed_i=min(remaining);remaining.remove(seed_i);region=[seed_i];queue=deque([seed_i])
+            for seed_i in candidates:
+                if seed_i not in remaining:continue
+                remaining.remove(seed_i);region=[seed_i];queue=deque([seed_i])
                 while queue:
                     for j in neighbors(queue.popleft(),w,h):
                         if j in remaining:remaining.remove(j);region.append(j);queue.append(j)
@@ -455,6 +538,7 @@ class FrontierWorker:
         self.cfg=cfg;self.run=None;self.task=None;self.tracker=Tracker(cfg)
         self.submitted_at=self.observed_at=0.;self.pending_revision=None
         self.observed_revision=None
+        self.pending_pose=self.observed_seed=self.handoff=None
         self.late_retry=False
         self.hold_at=None;self.hold_signature=None
         self.excluded=[];self.deferred=[];self.replan=False
@@ -466,6 +550,7 @@ class FrontierWorker:
         self.run=run;self.task=None;self.tracker=Tracker(self.cfg)
         self.submitted_at=self.observed_at=0.
         self.observed_revision=None
+        self.pending_pose=self.observed_seed=self.handoff=None
         self.late_retry=False
         self.hold_at=None;self.hold_signature=None
         self.excluded=[];self.replan=False
@@ -475,13 +560,26 @@ class FrontierWorker:
             self.blocked_passages = []
         self.recent_frontiers=[]
 
-    def exclude_goal(self,goal,now,ttl=30.,radius=.35):
+    def exclude_goal(self,goal,now,ttl=30.,radius=.35,*,arrived=False):
         self.excluded.append((goal['x_m'],goal['y_m'],now+ttl,radius));self.excluded=self.excluded[-64:]
         anchor=goal.get('frontier_anchor')
         if anchor is not None:
             self.recent_frontiers.append((*anchor,now+max(ttl,30.)))
             self.recent_frontiers=self.recent_frontiers[-16:]
+        candidate=self.tracker.result
         self.invalidate_plan()
+        if (arrived and self.observed_seed and candidate
+                and candidate.get('planning_backend')=='nav2' and candidate.get('seed_body_clear')
+                and candidate.get('goal') and not candidate.get('passage')
+                and candidate['reason'] in ('APPROACH_FRONTIER','VISIT_UNTRAVERSED_FREE_SPACE','REOBSERVE_SMALL_EDGE')):
+            # Only retain a different destination, never a velocity. On the
+            # next tick verify the new map and pose after the stop handshake.
+            next_goal=candidate['goal']
+            point=next_goal['x_m'],next_goal['y_m']
+            if (math.dist(point,(goal['x_m'],goal['y_m']))>=max(radius,.25)
+                    and not (anchor and next_goal.get('frontier_anchor')
+                             and math.dist(anchor,next_goal['frontier_anchor'])<.35)):
+                self.handoff=candidate,self.observed_seed
 
     def defer_cluster(self, goal, now, ttl=30., *, passage=None):
         """Pause the failed frontier and nearby viewpoints for this run only."""
@@ -498,6 +596,7 @@ class FrontierWorker:
         # Do not corrupt the timestamp of a plan still running in the executor.
         # Discard that result and submit a new plan with the exclusion applied.
         self.replan=True
+        self.handoff=None
         self.tracker.result=None
         self.tracker.complete=False
 
@@ -515,9 +614,10 @@ class FrontierWorker:
         if not self.visited or math.hypot(point[0]-self.visited[-1][0],point[1]-self.visited[-1][1])>=.15:
             self.visited.append(point);self.visited=self.visited[-4096:]
 
-    def poll(self,snapshot,pose,revision,now,run,elapsed,travel):
+    def poll(self,snapshot,pose,revision,now,run,elapsed,travel,*,active_goal=None):
         if self.run!=run:self.reset(run)
         self.record_visit(pose)
+        handoff,self.handoff=self.handoff,None
         if self.task and self.task.done():
             finished=self.task
             self.task=None
@@ -537,6 +637,7 @@ class FrontierWorker:
                         self.late_retry=False
                         self.observed_at=now
                         self.observed_revision=self.pending_revision
+                        self.observed_seed=(self.submitted_at,self.pending_pose) if self.pending_pose else None
                         self.tracker.observe(result,now,self.pending_revision,elapsed,travel)
         if self.task and now-self.submitted_at>PLAN_SOFT_LIMIT_SEC:
             # asyncio cancellation cannot stop the thread already tracing the
@@ -544,9 +645,13 @@ class FrontierWorker:
             # planner or starting a new goal from its overdue result.
             if self.late_retry or now-self.submitted_at>=PLAN_HARD_LIMIT_SEC:return None,'EXPLORATION_PLAN_TIMEOUT'
             return None,None
-        if self.task is None and (self.replan or self.tracker.result is None or now-self.submitted_at>=1.):
+        point=pose['x_m'],pose['y_m']
+        near=bool(active_goal and math.dist(point,(active_goal['x_m'],active_goal['y_m']))<.20)
+        interval=.45 if near else 1.
+        if self.task is None and (self.replan or self.tracker.result is None or now-self.submitted_at>=interval):
             self.replan=False
             self.pending_revision=revision;self.submitted_at=now
+            self.pending_pose=dict(pose)
             self.excluded=[g for g in self.excluded if now<g[2]]
             self.deferred = [group for group in self.deferred if now < group[2]]
             self.blocked_passages = [item for item in self.blocked_passages if now < item[1]]
@@ -555,7 +660,18 @@ class FrontierWorker:
                      '_blocked_passages':[door for door, _ in self.blocked_passages],
                      '_deferred_clusters':[(anchor, point) for anchor, point, _ in self.deferred],
                      '_recent_frontiers':[(x,y) for x,y,_ in self.recent_frontiers], '_visited_poses':list(self.visited)}
+            if near:
+                options['_arrival_anchor']=active_goal.get('frontier_anchor')
             self.task=asyncio.create_task(asyncio.to_thread(plan,snapshot,dict(pose),options))
+        if handoff and active_goal is None:
+            candidate,(at,seed)=handoff
+            if (0<=now-at<=1. and math.dist(point,(seed['x_m'],seed['y_m']))<=.10
+                    and abs(math.remainder(pose['yaw_rad']-seed['yaw_rad'],math.tau))<=.15
+                    and candidate['source_signature']==source_signature(snapshot)):
+                from .footprint import body_clear
+                if body_clear(snapshot,pose,self.cfg['footprint'])['clear']:
+                    # One-shot hint. Never count as another coverage sample.
+                    return {**candidate,'handoff':True},None
         if self.tracker.result and now-self.observed_at>PLAN_SOFT_LIMIT_SEC:return None,None
         return self.tracker.result,None
 

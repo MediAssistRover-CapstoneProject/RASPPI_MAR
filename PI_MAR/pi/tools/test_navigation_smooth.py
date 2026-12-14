@@ -45,6 +45,25 @@ class TrackingTests(unittest.TestCase):
             self.assertTrue(state['map_pose']['fresh'])
             self.assertEqual(state['map_pose']['value']['initialization_revision'],3)
             self.assertIsNone(a.pose_reseed_revision)
+            a.pose_reseed_revision=2
+            a.worker['localization']=dict(publish_metrics=True,scan_bootstrap=True)
+            status={**before,'initialization_revision':3,'ready':True,'reason':'LOCALIZED',
+                    'reasons':[],'mode':'global','scan_verified':True,'metrics':{'scan_match':.89}}
+            a._localization_status(N(data=json.dumps(status)))
+            state=a.telemetry()
+            self.assertTrue(state['map_pose']['fresh'])
+            self.assertEqual(state['localization']['scan_match'],.89)
+            self.assertIsNone(a.pose_reseed_revision)
+            # An explicit new revision still needs verified geometry when metrics are disabled.
+            a.pose_reseed_revision=2
+            a.worker['localization']['publish_metrics']=False
+            a._localization_status(N(data=json.dumps({**status,'scan_verified':False})))
+            self.assertFalse(a.telemetry()['map_pose']['fresh'])
+            a._localization_status(N(data=json.dumps(status)))
+            state=a.telemetry()
+            self.assertTrue(state['map_pose']['fresh'])
+            self.assertNotIn('scan_match',state['localization'])
+            self.assertIsNone(a.pose_reseed_revision)
 
     def test_recorded_nav2_reverse_and_small_turn_reach_motor_gate(self):
         a=object.__new__(RosAdapter);a.lock=threading.Lock()
@@ -274,7 +293,8 @@ class MoveTests(unittest.IsolatedAsyncioTestCase):
             return not blocked(clock[0])
         a._navigation_context=context
         a.telemetry=lambda:{'map_pose':{'fresh':not blocked(clock[0]),'value':dict(x_m=0.,y_m=0.,yaw_rad=0.)},
-                            'gate':{'age_sec':0.},'localization':{'reason':localization_reason(clock[0])}}
+                            'gate':{'age_sec':0.},'localization':{'reason':localization_reason(clock[0]) or 'LOCALIZED'}}
+        a.health=Mock(return_value={'sensors_ready':True})
         a.publish_navigation_velocity=Mock(side_effect=lambda speed,**kwargs:velocity(clock[0]))
         async def sleep(_):clock[0]+=.05
         with patch.dict(sys.modules,{'nav2_msgs.action':N(NavigateToPose=N(Goal=lambda:N()))}),\

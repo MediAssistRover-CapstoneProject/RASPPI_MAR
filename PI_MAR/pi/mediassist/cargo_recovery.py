@@ -584,13 +584,70 @@ class CargoRecovery:
                     if error.code!='PATH_UNAVAILABLE' or not escape:raise
                     await self._plan_with_cargo_recovery(p,endpoint_id,meta,force_escape=True)
 
+    def _checked_alignment_profile(self):
+        runtime=getattr(self,'worker',{}).get('navigation_runtime',{})
+        profile=runtime.get('geometry',{}).get('profile')
+        return profile=='cargo' or (profile=='bare' and bool(runtime.get('map_yaml'))
+                                   and runtime.get('controller')=='HOLONOMIC_DWB'
+                                   and not runtime.get('forward_only',False))
+
+    async def _refine_endpoint_pose(self,p,endpoint_id):
+        """One bounded body-frame correction after the main turn, then remeasure."""
+        runtime=self.worker.get('navigation_runtime',{})
+        if (runtime.get('controller')!='HOLONOMIC_DWB' or runtime.get('forward_only')
+                or not runtime.get('map_yaml') or not self._checked_alignment_profile()
+                or self.cfg['motion'].get('chassis_model')!='MENTORPI_M1_MECANUM'):
+            return
+        target=self.cfg['endpoints'][endpoint_id]
+        def residual(pose):
+            dx,dy=target['x_m']-pose['x_m'],target['y_m']-pose['y_m']
+            return dx,dy,math.hypot(dx,dy),wrap(target['yaw_rad']-pose['yaw_rad'])
+        sample=self.telemetry().get('map_pose',{})
+        if not sample.get('fresh'):raise StepError('LOCALIZATION_LOST_AT_GOAL')
+        _,_,error,delta=residual(sample['value'])
+        if error<=.06 and abs(delta)<=.10:return
+        await self.wait_fall_motion_hold()
+        state,pose=self._cargo_pose()
+        if not self._localization_recovery_ready(True,state):raise StepError('LOCALIZATION_LOST_AT_GOAL')
+        dx,dy,error,delta=residual(pose)
+        if not (0.<=error<=.15 and abs(delta)<=.35):return
+        grid=self._local_alignment_grid()
+        if grid is None:return
+        if .06<error and not getattr(self,'cargo_arrival_reposition_used',False):
+            # Move towards the endpoint, leaving two cm for a soft stop.
+            # Positive distance means reverse in maneuver_points().
+            yaw=pose['yaw_rad'];c,s=math.cos(yaw),math.sin(yaw)
+            ratio=min(.10,error-.02)/error
+            distance=-(c*dx+s*dy)*ratio
+            lateral=(-s*dx+c*dy)*ratio
+            if abs(distance)<.002:distance=0.
+            if abs(lateral)<.002:lateral=0.
+            motion=self.cfg['motion']
+            if distance>0 and not motion.get('allow_reverse'):return
+            if lateral and not motion.get('allow_strafe'):return
+            if self._cargo_alignment_clear(pose,distance,yaw,lateral,0.,grid):
+                self.cargo_arrival_reposition_used=True
+                self.node.get_logger().info(f'ENDPOINT_FINE_ADJUST endpoint={endpoint_id} error_m={error:.3f} reverse_m={distance:.3f} lateral_m={lateral:.3f}')
+                await self._cargo_reposition(distance,lateral,{**p,'max_speed_mps':min(.08,p['max_speed_mps'])})
+                await self._wait_stationary()
+                await self._settle_final_pose(endpoint_id)
+                state,pose=self._cargo_pose()
+                if not self._localization_recovery_ready(True,state):raise StepError('LOCALIZATION_LOST_AT_GOAL')
+                _,_,error,delta=residual(pose)
+        if (error<=.10+1e-9 and .10<abs(delta)<=.35
+                and not getattr(self,'endpoint_fine_turn_used',False)):
+            self.endpoint_fine_turn_used=True
+            self.node.get_logger().info(f'ENDPOINT_FINE_TURN endpoint={endpoint_id} delta_rad={delta:.3f}')
+            await self._finish_heading(p,endpoint_id,fine=True)
+            await self._wait_stationary()
+            await self._settle_final_pose(endpoint_id)
+
     async def _align_arrival_heading(self,p,endpoint_id):
         await self._cargo_prepare_final_heading(p,endpoint_id)
         try:
             return await self._finish_heading(p,endpoint_id)
         except StepError as exc:
-            runtime=getattr(self,'worker',{}).get('navigation_runtime',{})
-            if (exc.code!='FINAL_ALIGNMENT_BLOCKED' or runtime.get('geometry',{}).get('profile')!='cargo'
+            if (exc.code!='FINAL_ALIGNMENT_BLOCKED' or not self._checked_alignment_profile()
                     or getattr(self,'cargo_arrival_reposition_used',False)):
                 raise
         # Nav2 has stopped the previous Spin. Confirm a fresh arrival pose
@@ -603,7 +660,7 @@ class CargoRecovery:
 
     async def _cargo_prepare_final_heading(self,p,endpoint_id,require_reposition=False):
         runtime=getattr(self,'worker',{}).get('navigation_runtime',{})
-        if runtime.get('geometry',{}).get('profile')!='cargo':return
+        if not self._checked_alignment_profile():return
         self.cargo_final_turn_sign=None
         _,origin=self._cargo_pose();target=self.cfg['endpoints'][endpoint_id]
         if abs(wrap(target['yaw_rad']-origin['yaw_rad']))<=.10:return
@@ -617,9 +674,10 @@ class CargoRecovery:
             offsets=offsets[:1]+short_sides+offsets[1:]
         for delta,(distance,lateral) in ((delta,offset) for delta in options for offset in offsets):
             if require_reposition and not (distance or lateral):continue
+            if (distance or lateral) and runtime.get('controller')=='HOLONOMIC_DWB' and grid is None:continue
             if (distance or lateral) and getattr(self,'cargo_arrival_reposition_used',False):continue
             points=maneuver_points(origin,distance,target['yaw_rad'],lateral,delta)
-            if math.hypot(points[-1][0]-target['x_m'],points[-1][1]-target['y_m'])>.10:continue
+            if math.hypot(points[-1][0]-target['x_m'],points[-1][1]-target['y_m'])>.10+1e-9:continue
             if not self._cargo_alignment_clear(origin,distance,target['yaw_rad'],lateral,delta,grid):continue
             self.cargo_final_turn_sign=math.copysign(1.,delta)
             if distance or lateral:
@@ -627,7 +685,7 @@ class CargoRecovery:
                 self.node.get_logger().info(
                     f'CARGO_FINAL_REPOSITION endpoint={endpoint_id} distance_m={distance:.3f} '
                     f'lateral_m={lateral:.3f} planned_yaw_delta={delta:.4f}')
-                await self._cargo_reposition(distance,lateral,p)
+                await self._cargo_reposition(distance,lateral,{**p,'max_speed_mps':min(.08,p.get('max_speed_mps',.08))})
                 await self._wait_stationary()
                 _,actual=self._cargo_pose()
                 if abs(wrap(target['yaw_rad']-actual['yaw_rad']))<=.10:return
@@ -703,6 +761,8 @@ class CargoRecovery:
         if not self._navigation_context(allow_localization_pause=True,state=state):raise StepError('LOCALIZATION_NOT_READY')
         if not state.get('map_pose',{}).get('fresh'):raise StepError('LOCALIZATION_LOST')
         if state.get('gate',{}).get('age_sec',99.)>.6:raise StepError('SAFETY_GATE_LOST')
+        if getattr(self,'localization_required',False) and not self._localization_recovery_ready(True,state):
+            raise StepError('LOCALIZATION_NOT_READY')
         return state,state['map_pose']['value']
 
     def _cargo_saved_grid(self):
@@ -791,7 +851,12 @@ class CargoRecovery:
         if type(requested) not in (int,float) or not math.isfinite(requested) or not 0<requested<=.8:
             raise StepError('INVALID_CARGO_ESCAPE_SPEED')
         odom_origin=sample[0];started=time.monotonic();speed=min(requested,p['max_speed_mps'],self.cfg.get('max_speed_mps',requested))
-        if ux<0:speed=min(speed,self.cfg['motion'].get('max_reverse_speed_mps',.1)/(-ux))
+        if ux<0:
+            motion=self.cfg['motion']
+            rear_limit=min(motion.get('max_reverse_speed_mps',.1),
+                           (motion.get('lidar_braking') or {}).get('max_reverse_mps',.1))
+            speed=min(speed,rear_limit/(-ux))
+        if uy:speed=min(speed,.15/abs(uy))
         last_speed=0.;last_at=started-.05;motion_issued=False
         self.clear_navigation_velocity()
         try:
@@ -812,7 +877,8 @@ class CargoRecovery:
                 if time.monotonic()-started>length/max(min(speed,.04),.01)+2.:
                     raise StepError('CARGO_REVERSE_BLOCKED',details={'motion_issued':motion_issued})
                 if abs(wrap(pose['yaw_rad']-origin['yaw_rad']))>.15:raise StepError('CARGO_ESCAPE_HEADING_CHANGED')
-                remaining=max(0.,length-travelled)/length
+                # Millimetres of negative odometry jitter cannot extend the validated sweep.
+                remaining=min(1.,max(0.,length-travelled)/length)
                 clear,_=self._cargo_clear(pose,distance*remaining,pose['yaw_rad'],lateral=lateral*remaining)
                 if not clear:raise StepError('CARGO_REVERSE_BLOCKED',details={'motion_issued':motion_issued})
                 cap=speed

@@ -80,18 +80,31 @@ class SessionPoller:
         self.error='WAITING_FOR_SESSION_AUTHORIZATION';self.quit=threading.Event()
         self.thread=threading.Thread(target=self.run,daemon=True);self.thread.start()
     def run(self):
-        while not self.quit.is_set():
-            if self.mqtt_current():
-                self.quit.wait(.5);continue
-            try:
-                value=self.client.get(self.context['session_id'])
-                if value['mapId']!=self.context['map_id'] or value['mapAssetHash']!=self.context['map_asset_hash']:raise StepError('NAVIGATION_SESSION_MAP_CHANGED')
-                with self.lock:
-                    if self.value is None or value['initialization']['revision']>=self.value['initialization']['revision']:
-                        self.value=value;self.at=time.monotonic();self.error=None
-            except Exception as e:
-                self.failed(e)
-            self.quit.wait(self.POLL_INTERVAL_SEC)
+        # Poll only local RAM frequently. One HTTPS compatibility request at a
+        # time, never delaying a new MQTT revision or revocation behind a socket.
+        from concurrent.futures import ThreadPoolExecutor
+        pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='nav-authorization')
+        pending=None;next_get=time.monotonic()+.6
+        try:
+            while not self.quit.is_set():
+                now=time.monotonic()
+                if self.mqtt_current():
+                    if pending is not None:pending.cancel();pending=None
+                    next_get=now+self.POLL_INTERVAL_SEC
+                elif pending is not None and pending.done():
+                    try:
+                        value=pending.result()
+                        if value['mapId']!=self.context['map_id'] or value['mapAssetHash']!=self.context['map_asset_hash']:
+                            raise StepError('NAVIGATION_SESSION_MAP_CHANGED')
+                        with self.lock:
+                            if self.value is None or value['initialization']['revision']>=self.value['initialization']['revision']:
+                                self.value=value;self.at=request_at;self.error=None
+                    except Exception as e:self.failed(e)
+                    pending=None;next_get=now+self.POLL_INTERVAL_SEC
+                elif pending is None and now>=next_get:
+                    request_at=now;pending=pool.submit(self.client.get,self.context['session_id'])
+                self.quit.wait(.15)
+        finally:pool.shutdown(wait=False,cancel_futures=True)
     def mqtt_current(self):
         from .navigation_authorization import read
         cached=read(self.client.cfg)
@@ -105,7 +118,9 @@ class SessionPoller:
                 if self.value and value['initialization']['revision']<self.value['initialization']['revision']:
                     return False
                 # Reading a mailbox twice never renews its authorization time.
-                if at>self.at:self.value=value;self.at=at;self.error=None
+                if (at>self.at or self.value and
+                        value['initialization']['revision']>self.value['initialization']['revision']):
+                    self.value=value;self.at=at;self.error=None
                 return self.value is not None
         except StepError as error:
             # An explicit current MQTT revocation is authoritative. Do not

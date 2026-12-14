@@ -127,6 +127,9 @@ def load(path):
         or len(speech["device"])>160 or speech["device"].startswith("-")):
         raise StepError("INVALID_SPEECH_CONFIG")
     if speech.get('engine') == 'fpt-be': speech['engine'] = 'be-tts'
+    reminder = speech.setdefault('sos_reminder_sec', 20)
+    if type(reminder) is not int or (reminder != 0 and not 10 <= reminder <= 120):
+        raise StepError('INVALID_SOS_REMINDER_SEC')
     from .speech import playback_volume
     speech.setdefault('default_volume', 100)
     playback_volume(speech)

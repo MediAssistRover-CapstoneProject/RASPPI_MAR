@@ -94,12 +94,16 @@ class PlanningTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import Mock,AsyncMock,patch
         from mediassist.ros_adapter import RosAdapter
         a=RosAdapter.__new__(RosAdapter)
-        a.cfg={'ros':{'map_frame':'map'},'navigation':{'planner_id':'GridBased','planning_timeout_sec':3}}
+        a.cfg={'ros':{'map_frame':'map'},'navigation':{'planner_id':'GridBased','planning_timeout_sec':3},
+               'endpoints':{'endpoint':{'x_m':0.,'y_m':0.,'yaw_rad':0.}}}
         a._prerequisites=AsyncMock();a._check_endpoint_footprint=Mock();a._wait_navigation_server=AsyncMock()
         a._pose=Mock();a.stop=AsyncMock(return_value=True);a.node=Mock();a.planner=Mock()
         handle=N(accepted=True,get_result_async=lambda:None)
         sequence=[]
-        for r in results:sequence.extend([handle,r])
+        for r in results:
+            # Even an aborted Nav2 action returns a typed result envelope.
+            if not hasattr(r,'result'):r.result=N()
+            sequence.extend([handle,r])
         a.future=AsyncMock(side_effect=sequence)
         with patch.dict(sys.modules,{'nav2_msgs.action':N(ComputePathToPose=N(Goal=N))}),patch('mediassist.ros_adapter.asyncio.sleep',new=AsyncMock()):
             try:await a._plan({},'endpoint')

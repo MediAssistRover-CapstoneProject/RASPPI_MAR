@@ -58,7 +58,7 @@ def nav2_params(base, controller, footprint, speed=0.05, angular=0.3, mecanum=Fa
     follow = ctl['FollowPath']
     if follow.get('plugin') != 'dwb_core::DWBLocalPlanner':
         raise ValueError('Expected installed Hiwonder DWB profile; do not replace an unknown controller silently')
-    # Saved-map escort/delivery follows its heading. Exploration may strafe.
+    # Keep lateral travel slower for saved-map MOVE than for exploration.
     lateral = speed if mecanum and fast_mapping else min(speed,.15) if holonomic_move else 0.0
     reverse = min(speed,reverse_limit) if holonomic_move else speed if mecanum and not forward_only else 0.
     if not 0. <= reverse <= speed:
@@ -200,15 +200,26 @@ def nav2_params(base, controller, footprint, speed=0.05, angular=0.3, mecanum=Fa
     if holonomic_move:
         # Let the chassis translate around a corner before turning. DWB checks
         # each sampled trajectory against the actual padded body in the costmap.
-        for critic in ('PathDist','GoalDist','Twirling'):
+        for critic in ('PathDist','GoalDist','Twirling','PreferForward'):
             if critic not in follow['critics']:follow['critics'].append(critic)
         follow['critics']=[critic for critic in follow['critics']
                            if critic not in ('RotateToGoal','GoalAlign','PathAlign')]
         follow.update({'PathDist.scale':32.,'GoalDist.scale':20.,'Twirling.scale':12.})
+        # Prefer a straight approach only when candidate costs are close. Humble's
+        # GoalDist uses 0.5 * resolution * scale per cell, so 0.10 costs less
+        # than one 2.5 cm cell. A clear reverse/side route can still win.
+        # Twirling already scores turns. Do not penalize pure rotation twice.
+        follow.update({'PreferForward.scale':.10,'PreferForward.penalty':1.,
+                       'PreferForward.strafe_x':min(.02, .8*follow['min_speed_xy']),
+                       'PreferForward.strafe_theta':follow['min_speed_theta'],
+                       'PreferForward.theta_scale':0.})
         follow.update(vx_samples=11,vy_samples=5,vtheta_samples=7,
                       sim_time=1.,linear_granularity=.025,angular_granularity=.08)
         ctl.update(failure_tolerance=2.,controller_frequency=15.)
-        ctl['general_goal_checker'].update(xy_goal_tolerance=.04,yaw_goal_tolerance=math.pi,stateful=True)
+        # Stop translation inside the final 8 cm pose check. Keep the last
+        # 2 cm for settling and verify the actual position after braking.
+        follow['xy_goal_tolerance']=.06
+        ctl['general_goal_checker'].update(xy_goal_tolerance=.06,yaw_goal_tolerance=math.pi,stateful=True)
         ctl['progress_checker'].update(required_movement_radius=.04,movement_time_allowance=20.)
         # Local trajectories also check mapped walls beyond live sensor coverage.
         local=result['local_costmap']['local_costmap']['ros__parameters']

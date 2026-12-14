@@ -72,8 +72,8 @@ class VoiceActions:
         self.before_dispatch=before_dispatch
         self.marker=Path(marker).with_name('voice-action-pending.json');self.pending=None
         self.speed=config.get('navigation_speed_mps', 0.35)
-        if type(self.speed) not in (int,float) or not math.isfinite(self.speed) or not 0.10 <= self.speed <= 0.35:
-            raise StepError('VOICE_NAVIGATION_SPEED_REQUIRES_0P10_TO_0P35')
+        if type(self.speed) not in (int,float) or not math.isfinite(self.speed) or not 0.10 <= self.speed <= 0.60:
+            raise StepError('VOICE_NAVIGATION_SPEED_REQUIRES_0P10_TO_0P60')
         self.ready_timeout=config.get('navigation_ready_timeout_sec',6.)
         if (type(self.ready_timeout) not in (int,float) or not math.isfinite(self.ready_timeout)
                 or not .5<=self.ready_timeout<=15.):raise StepError('INVALID_VOICE_NAVIGATION_READY_TIMEOUT')

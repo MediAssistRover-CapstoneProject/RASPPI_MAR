@@ -181,7 +181,7 @@ class CargoGeometryTests(unittest.TestCase):
         for name in ('global_costmap', 'local_costmap'):
             base[name] = {name: {'ros__parameters': {'inflation_layer': {}}}}
         controller = {'controller_server': {'ros__parameters': {
-            'FollowPath': {'plugin': 'dwb_core::DWBLocalPlanner', 'critics': ['BaseObstacle'],
+            'FollowPath': {'plugin': 'dwb_core::DWBLocalPlanner', 'critics': ['BaseObstacle','PreferForward'],
                            'BaseObstacle.scale': .02}, 'progress_checker': {}, 'general_goal_checker': {}}}}
         local = base['local_costmap']['local_costmap']['ros__parameters']
         for resolution in (.05, .025, .1):
@@ -194,6 +194,20 @@ class CargoGeometryTests(unittest.TestCase):
                 follow = params['controller_server']['ros__parameters']['FollowPath']
                 # The real Humble critic applies resolution * configured scale.
                 self.assertAlmostEqual(resolution * follow['ObstacleFootprint.scale'], .02)
+                self.assertEqual(follow['critics'].count('PreferForward'), 1)
+                # Humble's PreferForward critic penalizes backward motion and
+                # slow-x strafing. Avoid double-penalizing in-place rotation.
+                def preference(vx, yaw_rate):
+                    if vx < 0 or (vx < follow['PreferForward.strafe_x']
+                            and abs(yaw_rate) < follow['PreferForward.strafe_theta']):
+                        return follow['PreferForward.scale'] * follow['PreferForward.penalty']
+                    return follow['PreferForward.scale'] * abs(yaw_rate) * follow['PreferForward.theta_scale']
+                self.assertEqual(preference(.025, 0.), 0.)
+                self.assertEqual(preference(0., .20), 0.)
+                for vx in (0., -.15):
+                    # A one-cell gain in GoalDist can outweigh this soft cost.
+                    self.assertGreater(preference(vx, 0.), 0.)
+                    self.assertLess(preference(vx, 0.), .5 * resolution * follow['GoalDist.scale'])
                 self.assertIn('ObstacleFootprint', follow['critics'])
                 self.assertEqual((follow['min_vel_x'], follow['min_vel_y'], follow['max_vel_y']),
                                  (-.15, -.15, .15))
@@ -203,6 +217,31 @@ class CargoGeometryTests(unittest.TestCase):
         mapping = nav2_params(base, controller, footprint_rectangle(**BARE), .6, .8,
                               mecanum=True, fast_mapping=True)
         self.assertEqual(mapping['controller_server']['ros__parameters']['FollowPath']['ObstacleFootprint.scale'], 1.)
+
+    def test_travel_policy_prefers_commissioned_m1_and_respects_explicit_choices(self):
+        from run_navigation_session import travel_policy_for, reverse_limit_for
+        _,hw=fixtures()
+        motion=hw['motion']
+        self.assertEqual(travel_policy_for(hw), 'FORWARD_PATH')
+        motion.update(commissioned=True,cart_footprint_validated=True,watchdog_validated=True,
+                      allow_strafe=True,allow_reverse=True,max_reverse_speed_mps=.35)
+        motion['lidar_braking'].update(vehicle='rigid',enabled=True,include_points=True,max_reverse_mps=.25)
+        self.assertEqual(travel_policy_for(hw), 'HOLONOMIC')
+        self.assertEqual(reverse_limit_for(motion), .25)
+        for key in ('commissioned','cart_footprint_validated','watchdog_validated','allow_strafe'):
+            with self.subTest(flag=key), patch.dict(motion,{key: False}):
+                self.assertEqual(travel_policy_for(hw), 'FORWARD_PATH')
+        with patch.dict(motion['lidar_braking'],include_points=False):
+            self.assertEqual(travel_policy_for(hw), 'FORWARD_PATH')
+        with patch.dict(motion,allow_reverse=False):
+            self.assertEqual(reverse_limit_for(motion), 0.)
+        with patch.dict(motion,max_reverse_speed_mps=.08):
+            self.assertEqual(reverse_limit_for(motion), .08)
+        hw['navigation']['travel_policy']='FORWARD_PATH'
+        self.assertEqual(travel_policy_for(hw), 'FORWARD_PATH')
+        self.assertEqual(travel_policy_for(hw,'HOLONOMIC'), 'HOLONOMIC')
+        hw['navigation']['travel_policy']='HOLONOMIC'
+        self.assertEqual(travel_policy_for(hw,'FORWARD_PATH'), 'FORWARD_PATH')
 
     def test_session_generator_writes_consistent_private_runtime_without_changing_base(self):
         import json
@@ -214,6 +253,7 @@ class CargoGeometryTests(unittest.TestCase):
         hw.update(capabilities=[], ros={'map_frame': 'map'})
         hw['motion'].update(allow_strafe=True, allow_reverse=True, max_reverse_speed_mps=.15,
                             max_angular_speed_rps=.8)
+        hw['motion']['lidar_braking']['max_reverse_mps']=.25
         hw['navigation']['max_speed_mps'] = .4
         hw['navigation']['planning_timeout_sec'] = 8.
         before = copy.deepcopy((configured, hw))
@@ -244,7 +284,14 @@ class CargoGeometryTests(unittest.TestCase):
                      patch.object(runner, 'nav_parameters', side_effect=lambda params, hardware: params), \
                      patch.object(Path, 'is_file', return_value=True), patch.object(Path, 'read_text', new=read):
                     options = {} if policy == 'FORWARD_PATH' else {'travel_policy': policy}
-                    root, _, _ = runner.prepare(Path(folder)/'base.json', 'session', **options)
+                    # Redirect the Linux RAM mailbox to the test sandbox on Windows.
+                    real_path = Path
+                    (real_path(folder)/'shm').mkdir()
+                    def runtime_path(*parts):
+                        if parts==('/dev/shm',):return real_path(folder)/'shm'
+                        return real_path(*parts)
+                    with patch.object(runner,'Path',side_effect=runtime_path), patch.object(os,'getuid',return_value=0,create=True):
+                        root, _, _ = runner.prepare(Path(folder)/'base.json', 'session', **options)
                 runtime = json.loads((root/'worker.json').read_text())
                 hardware = json.loads((root/'hardware.json').read_text())
                 import yaml
@@ -255,6 +302,7 @@ class CargoGeometryTests(unittest.TestCase):
                 forward = policy == 'FORWARD_PATH'
                 self.assertEqual(nav['controller'], 'REGULATED_PURSUIT' if forward else 'HOLONOMIC_DWB')
                 self.assertEqual(nav['forward_only'], forward)
+                self.assertEqual(params['global_costmap']['global_costmap']['ros__parameters']['resolution'], .025)
                 follow = params['controller_server']['ros__parameters']['FollowPath']
                 if forward:
                     self.assertEqual(follow['plugin'], 'mar_navigation::ForwardPivotController')
@@ -264,6 +312,7 @@ class CargoGeometryTests(unittest.TestCase):
                     self.assertEqual(follow['desired_linear_vel'], .4)
                 else:
                     self.assertIn('ObstacleFootprint', follow['critics'])
+                    self.assertIn('PreferForward', follow['critics'])
                     self.assertEqual(follow['max_vel_y'], .15)
                     self.assertEqual(follow['min_vel_x'], -.15)
                     self.assertEqual(follow['max_vel_x'], .4)

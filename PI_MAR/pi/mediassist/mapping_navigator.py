@@ -622,7 +622,7 @@ class MappingNavigator:
             if returning:
                 return (0.,0.,0.), 'RETURN_FINISHED' if terminal.status==4 else 'RETURN_ROUTE_UNAVAILABLE'
             self.last_failure = None
-            self.exploration.exclude_goal(target,now,ttl=5.,radius=.12)
+            self.exploration.exclude_goal(target,now,ttl=5.,radius=.12,arrived=True)
             return (0.,0.,0.),'OBSERVING_FRONTIER'
         if self.target is None:
             goal=plan['goal']
@@ -683,19 +683,23 @@ class MappingNavigator:
                 or now-self.started>cfg.get('frontier_goal_timeout_sec',60.)):
             return await self.failed_goal(self.target, pose, now, 'REPLANNING_STALLED_FRONTIER')
         velocity,fresh=self.adapter.navigation_velocity()
+        odom = getattr(self.adapter, 'odom_twist_sample', None)
+        stopped=(odom is not None and -.05 <= now - odom[1] <= .35
+                 and all(abs(v)<=.01 for v in odom[0]) and len(odom[0])==3)
         if not fresh:
             self.rotation_sample=None
             self.stationary_at = None
             if self.velocity_missing_at is None:self.velocity_missing_at=now
-            if now-self.velocity_missing_at>3. and now-self.started>5.:
+            # A verified standstill with no new Nav2 command can replan after
+            # two controller planning cycles. Keep the cold-start grace period.
+            fast_retry=stopped and not moved and not returning and not self.passage
+            missing,minimum=(2.,3.) if fast_retry else (3.,5.)
+            if now-self.velocity_missing_at>=missing and now-self.started>=minimum:
                 return await self.failed_goal(self.target, pose, now, 'REPLANNING_STALE_NAV2', recover=False)
             return (0.,0.,0.),'WAITING_FOR_NAV2_VELOCITY'
         self.velocity_missing_at=None
-        odom = getattr(self.adapter, 'odom_twist_sample', None)
         replan_after = cfg.get('frontier_stationary_replan_sec', 2.)
-        stationary = (not returning and not moved and max(map(abs, velocity)) <= .005
-                      and odom is not None and -.05 <= now - odom[1] <= .35
-                      and max(map(abs, odom[0])) <= .01)
+        stationary = not returning and not moved and max(map(abs, velocity)) <= .005 and stopped
         if stationary:
             if self.stationary_at is None:
                 self.stationary_at = now

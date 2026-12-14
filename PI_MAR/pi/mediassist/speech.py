@@ -9,6 +9,11 @@ from .contracts import StepError
 from .store import utcnow
 
 
+def offline_wpm(base=150):
+    """Local synthesis has no BE profile. Cloud audio is already speed-adjusted."""
+    return round(base * 1.30)
+
+
 def playback_volume(config, requested=None):
     value = config.get('default_volume', 100) if requested is None else requested
     if type(value) is not int or not 0 <= value <= 100:
@@ -109,7 +114,7 @@ class SpeechPlayer:
                     Path(wav).write_bytes(raw)
                 elif engine == 'espeak-ng':
                     await self.process([synth, '-v', data.get('language_code', 'vi'),
-                        '-s', str(data.get('speed_wpm', 150)), '-a', str(volume),
+                        '-s', str(offline_wpm(data.get('speed_wpm', 150))), '-a', str(volume),
                         '-w', wav, '--stdin'], data['text'].encode('utf-8'))
                 else:
                     raise StepError('INVALID_SPEECH_ENGINE')

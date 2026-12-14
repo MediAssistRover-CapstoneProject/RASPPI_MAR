@@ -55,6 +55,7 @@ class QualityGate:
     def reset(self):
         self.since=None;self.count=0;self.last_scan=None;self.previous_pose=None
         self.had_lock=False;self.last_good_at=None;self.recovering=False;self.tracking=False
+        self.precise_since=None;self.precise_count=0
     def update(self,now,sample):
         c=self.cfg;reasons=[];metrics={}
         # Remember the established hypothesis while stopped for a short dropout.
@@ -174,12 +175,26 @@ class QualityGate:
                                  and set(reasons)<=transient)
             if not self.recovering:self.had_lock=False
             self.tracking=False
+            self.precise_since=None;self.precise_count=0
             self.since=None;self.count=0;self.last_scan=None
             return dict(ready=False,reason=reasons[0],reasons=reasons,stable_scans=0,metrics=metrics)
+        # Shorter acquisition only after the independent global scan search.
+        # Every scan must be distinct, current, stationary and AMCL-confirmed.
+        precise=(not established and c.get('scan_bootstrap') is True and c['mode']=='global'
+                 and sample.get('unique_seed') is True and sample.get('stationary') is True
+                 and sample.get('amcl_tf_ready') is True and metrics['scan_match']>=.82
+                 and metrics['known_fraction']>=.8 and metrics['particle_support']>=.94
+                 and metrics['xy_std_m']<=.065 and metrics['yaw_std_rad']<=.09)
+        if not precise:self.precise_since=None;self.precise_count=0
         if sample.get('scan_sequence')!=self.last_scan:
             self.last_scan=sample.get('scan_sequence');self.count+=1
             if self.since is None:self.since=now
+            if precise:
+                if self.precise_since is None:self.precise_since=now
+                self.precise_count+=1
         needed_scans,needed_sec=(2,.5) if self.recovering else (c['stable_scans'],c['stable_sec'])
+        if precise and self.precise_count>=needed_scans and now-self.precise_since>=1.5:
+            needed_sec=min(needed_sec,1.5)
         ready=self.tracking or (self.count>=needed_scans and self.since is not None and now-self.since>=needed_sec)
         if ready:self.had_lock=True;self.last_good_at=now;self.recovering=False;self.tracking=True
         return dict(ready=ready,reason='LOCALIZED' if ready else 'VERIFYING',reasons=[],warnings=warnings,stable_scans=self.count,metrics=metrics)
@@ -192,9 +207,15 @@ class GridMatcher:
         # Build once per loaded map. Each scan endpoint is then an O(1) lookup,
         # rather than a Python search through hundreds of neighbouring cells.
         from .frontier_mapping import squared_distances
+        self.distance_field=None
         if any(v>=65 for v in cells):
             distances=squared_distances(bytearray(v>=65 for v in cells),width,height,boundary=False)
             self.near_occupied=bytes(d*resolution*resolution<=distance*distance+1e-12 for d in distances)
+            # Keep the exact field used for matching, in the same float32
+            # representation as the bounded global search (at most 1.2 MB).
+            if width*height<=300000:
+                from array import array
+                self.distance_field=array('f',distances)
         else:self.near_occupied=bytes(width*height)
     def index(self,x,y):
         ox,oy,yaw=self.origin;c,s=math.cos(yaw),math.sin(yaw);dx,dy=x-ox,y-oy

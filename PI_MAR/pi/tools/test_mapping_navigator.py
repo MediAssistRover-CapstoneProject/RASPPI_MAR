@@ -386,6 +386,24 @@ class NavigatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(velocity,(0.,0.,0.));self.assertEqual(reason,'REPLANNING_STALE_NAV2')
         self.adapter.stop.assert_awaited_once();self.assertFalse(self.navigator.active)
         self.exploration.exclude_goal.assert_called_once()
+    async def test_stale_velocity_replans_earlier_only_after_fresh_standstill(self):
+        with patch.dict(sys.modules,self.modules):
+            await self.navigator.tick(self.plan,self.pose,10.)
+            self.adapter.navigation_velocity.return_value=((1.,0.,0.),False)
+            await self.navigator.tick(self.plan,self.pose,10.5)
+            for now,odom in ((12.8,((0.,0.,0.),12.8)),(13.05,((0.,0.,0.),12.)),
+                             (13.1,((.06,0.,0.),13.1))):
+                self.adapter.odom_twist_sample=odom
+                velocity,reason=await self.navigator.tick(self.plan,self.pose,now)
+                self.assertEqual(velocity,(0.,0.,0.))
+                self.assertEqual(reason,'WAITING_FOR_NAV2_VELOCITY')
+            self.adapter.odom_twist_sample=((0.,0.,0.),13.2)
+            velocity,reason=await self.navigator.tick(self.plan,self.pose,13.2)
+        self.assertEqual(velocity,(0.,0.,0.))
+        self.assertEqual(reason,'REPLANNING_STALE_NAV2')
+        self.adapter.stop.assert_awaited_once()
+        self.assertFalse(self.navigator.active)
+
     async def test_goal_without_progress_is_stopped_and_excluded_instead_of_spinning_forever(self):
         with patch.dict(sys.modules,self.modules):
             await self.navigator.tick(self.plan,self.pose,10.)

@@ -52,7 +52,10 @@ class MotionSpeedTests(unittest.TestCase):
         self.assertLess(abs(reverse[0]), .8)
         self.assertEqual(limit_velocity((.8, 0., 0.), view, .5, profile)[0], (0., 0., 0.))
         self.assertEqual(limit_velocity((.8, 0., 0.), {**view, 'nearest_lidar_m':.05}, .1, profile)[0], (0., 0., 0.))
-        self.assertEqual(limit_velocity((0., 0., .8), {**view, 'rotation_clear':False}, .1, profile)[0], (0., 0., 0.))
+        # The rigid braking profile checks the actual swept arc when it has points.
+        blocked={**view,'rotation_clear':False,'obstacle_points':[(.13,.01)]}
+        self.assertEqual(limit_velocity((0., 0., .8), blocked, .1, profile)[0], (0., 0., 0.))
+        self.assertEqual(limit_velocity((0., 0., .8), {**view,'rotation_clear':False}, .1, profile)[0], (0.,0.,.8))
         near={**view,'nearest_lidar_m':.17,'obstacle_points':[(.17,0.)]}
         self.assertEqual(limit_velocity((.8,0.,0.),near,.1,profile)[0],(0.,0.,0.))
 

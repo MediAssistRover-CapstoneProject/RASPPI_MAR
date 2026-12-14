@@ -33,7 +33,7 @@ class WorkerErrorTests(unittest.IsolatedAsyncioTestCase):
                                   stop=AsyncMock(return_value=stop_confirmed))
         worker = StepWorker({}, {}, store, adapter)
         worker.acknowledged = AsyncMock()
-        step = {'stepType': step_type, 'params': {}, 'timeoutSec': 10}
+        step = {'jobStepId': 'step', 'stepType': step_type, 'params': {}, 'timeoutSec': 10}
         worker.active = step
         await worker.execute(step, 'correlation', 'accepted',
                              (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat())
@@ -58,6 +58,7 @@ class WorkerErrorTests(unittest.IsolatedAsyncioTestCase):
         worker, adapter, event = await self.execute_failure(
             HTTPError('https://be.example', 500, 'Failed', {}, None), 'MOVE', False)
         adapter.stop.assert_awaited_once()
+        self.assertEqual(worker.unconfirmed_move_step, 'step')
         self.assertEqual(worker.last_result['status'], 'RECOVERY_REQUIRED')
         self.assertEqual(event['errorCode'], 'PHYSICAL_STOP_UNCONFIRMED')
 

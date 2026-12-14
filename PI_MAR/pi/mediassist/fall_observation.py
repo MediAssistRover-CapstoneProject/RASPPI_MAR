@@ -98,7 +98,7 @@ class FallObservation:
             return None
         return ranked[0][1]
 
-    def offer(self, worker, result, captured_at, captured_mono, provider_session):
+    def offer(self, worker, result, captured_at, captured_mono, provider_session, *, depth_candidate=None):
         if not self.enabled:
             self._count_gate('PAUSE_DISABLED')
             return
@@ -148,7 +148,11 @@ class FallObservation:
         except (ValueError, TypeError, AttributeError):
             self._count_gate('TRACKING_REVISION_INVALID')
             return
-        for key, minimum in (('person_confidence', .4), ('min_keypoint_confidence', .5)):
+        # Only the locally constructed multi-exposure RGB-D request can
+        # lack joints. A flag sent by an image provider cannot opt into this.
+        checks = ((('person_confidence', .60),) if candidate is depth_candidate
+                  else (('person_confidence', .4), ('min_keypoint_confidence', .5)))
+        for key, minimum in checks:
             confidence = quality.get(key)
             if type(confidence) not in (int, float) or not math.isfinite(confidence) or not minimum <= confidence <= 1:
                 self._count_gate('POSE_CONFIDENCE_LOW')

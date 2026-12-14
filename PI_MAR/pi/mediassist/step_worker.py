@@ -185,8 +185,19 @@ class StepWorker:
             await self.abandoned("CANCELLED")
             result=self.last_result or {}
             safe=result.get("physicalStopConfirmed") is True and result.get("status")=="CANCELLED"
+            if safe and step.get('stepType') in ('MOVE','EXECUTE_SENSING'):
+                from .patrol_resume import remember_pause
+                try:
+                    remember_pause(self.adapter, step)
+                except Exception as error:
+                    # Optional diagnostics must not lose the confirmed cancel ACK.
+                    logging.warning('PATROL_PAUSE_POSE_UNAVAILABLE code=%s', type(error).__name__)
             self.receipt(command,safe,step,status=result.get("status","RECOVERY_REQUIRED"),
                          physicalStopConfirmed=result.get("physicalStopConfirmed",False))
+            if safe and step.get('stepType')=='MOVE' and step.get('params',{}).get('mode')=='PATROL':
+                # Report the actual status now. The next regular heartbeat can be 3s away.
+                # Do not synthesize IDLE or replace the durable stop acknowledgement.
+                self.request_heartbeat()
             return
         step=command["step"]
         if self.store.cancelled(step['jobId'],step['jobStepId']):
@@ -648,14 +659,34 @@ class StepWorker:
                 last_preview=time.monotonic()
             await asyncio.sleep(.1)
 
+    def report_localization_change(self,quality,pose,now):
+        """Wake the durable sender on transitions, never on every pose sample."""
+        revision=quality.get('initialization_revision',0)
+        if type(revision) is not int or revision<=0:return
+        ready=bool(quality.get('ready') and quality.get('age_sec',99)<=.75 and
+                   pose.get('fresh') and (pose.get('value') or {}).get('initialization_revision')==revision)
+        reason=quality.get('reason') if not ready else None
+        key=(revision,ready,reason if reason in ('SCAN_AMBIGUOUS','SCAN_SEARCH_UNAVAILABLE',
+              'POSE_RESEED_REQUIRED','BOOTSTRAP_TIMEOUT_NEEDS_INITIAL_POSE') else None)
+        previous=getattr(self,'last_localization_key',None)
+        if previous==key:return
+        # Coalesce instability while retaining immediate loss and revision events.
+        if (previous and previous[0]==revision and not previous[1]
+                and now-getattr(self,'last_localization_notice',0)<.6):return
+        self.last_localization_key=key;self.last_localization_notice=now
+        self.request_heartbeat()
+
     async def navigation_pose_loop(self, session):
-        """Latest ROS pose for viewing only; no extra ROS node, DB write or heartbeat."""
+        """Latest ROS pose for viewing only. Heartbeat carries authorization separately."""
         context=self.cfg.get('navigation_session')
         if not context:await asyncio.Future()
-        sequence=0
+        sequence=0;self.last_localization_key=None
         while True:
+            delay=.25
             if self.connection_ready:
                 state=self.adapter.telemetry();pose=state.get('map_pose',{});quality=state.get('localization',{})
+                self.report_localization_change(quality,pose,time.monotonic())
+                if quality.get('ready'):delay=.5
                 value=pose.get('value') or {}
                 if (pose.get('fresh') and quality.get('ready') and pose.get('age_sec',99)<=1.
                     and value.get('navigation_session_id')==context['session_id']
@@ -668,7 +699,7 @@ class StepWorker:
                         'mapAssetHash':context['map_asset_hash'],'initializationRevision':value['initialization_revision'],
                         'sequenceNo':sequence,'capturedAt':(datetime.now(timezone.utc)-timedelta(seconds=pose['age_sec'])).isoformat(),
                         'pose':dict(xM=value['x_m'],yM=value['y_m'],yawRad=value['yaw_rad'])},qos=0)
-            await asyncio.sleep(.2 if self.active and self.active.get('stepType')=='MOVE' else .5)
+            await asyncio.sleep(.2 if self.active and self.active.get('stepType')=='MOVE' else delay)
 
     async def settle_cancelled_moves(self):
         if self.active is not None or self.task and not self.task.done():

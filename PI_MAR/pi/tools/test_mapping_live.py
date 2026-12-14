@@ -149,6 +149,64 @@ class OverlayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(observer.location_reason,'BASE_FLOOR_FRAME_UNAVAILABLE')
             self.assertIsNone(observer.ground_height_m)
 
+    def test_legacy_ken_overlay_survives_worker_bridge_and_sos_packet(self):
+        from mediassist.patrol_fall import PatrolFallObserver
+        from mediassist.media_runtime import overlay_value,overlay_packet
+        observer=object.__new__(PatrolFallObserver)
+        observer.overlay_publisher=Mock()
+        observer.overlay_string=SimpleNamespace
+        algo='yolov8n-pose-ken-fall-v2-base-fallback'
+        for state in ('PERSON','OBSERVING','SUSPECTED_FALL','PERSON_ON_FLOOR'):
+            for reason,source,ken in (('',None,True),('KEN_MISSING',None,False),
+                                      ('KEN_INCOMPLETE','BASE_MATCHED_KEN',True),
+                                      ('KEN_MISSING','BASE',False), (None,None,False)):
+                box=dict(track_id=6,bbox=[.25,.1,.4,.85],confidence=.95,state=state,
+                         keypoints={str(i):[.3,.15+i*.04,.9] for i in range(17)})
+                if source:box['pose_source']=source
+                raw=dict(captured_at=datetime.now(timezone.utc).isoformat(),width=640,height=480,
+                         detections=[box],base_fallback_reason=reason)
+                observer.display_overlay(dict(algorithm=algo,overlay=raw))
+                data=observer.overlay_publisher.publish.call_args.args[0].data
+                clean=overlay_value(json.loads(data))
+                payload=overlay_packet(clean,S,5)
+                detected=json.loads(payload)['detections'][0]
+                self.assertEqual(detected.get('subject')=='DOLL',ken)
+                self.assertEqual(detected['state'],state)
+                self.assertEqual(detected['bbox'],box['bbox'])
+                self.assertEqual(len(detected['joints']),17)
+                self.assertEqual(observer.overlay_joint_count,17)
+                self.assertLessEqual(len(payload),1200)
+                self.assertNotIn('subject',box)
+                self.assertNotIn('joints',box)
+
+    def test_depth_is_display_only_and_stays_with_the_right_track(self):
+        from mediassist.media_runtime import overlay_packet, overlay_value
+        box=dict(track_id=1,bbox=[.1,.2,.3,.7],confidence=.8,state='PERSON',subject='DOLL',
+                 keypoints={str(i):[.12+i/100,.75,.9] for i in range(17)})
+        raw=dict(status='OK',width=640,height=480,captured_at=datetime.now(timezone.utc).isoformat(),
+                 detections=[{**box, 'track_id':i, 'depth_m':1.22, 'range_quality':'ESTIMATED'} for i in range(7)])
+        raw['detections'].append(dict(box,track_id=7,state='SUSPECTED_FALL',depth_m=.59212,
+                                      range_quality='MEASURED',map_quality='VERIFIED',x_m=9.99))
+        clean=overlay_value(raw)
+        self.assertEqual(overlay_value(clean),clean)
+        packet=overlay_packet(clean,S,3)
+        self.assertLessEqual(len(packet),1200)
+        first,second,*_=json.loads(packet)['detections']
+        self.assertEqual((first['track_id'],first['depth_m'],first['range_quality'],first['map_quality']),
+                         (7,.592,'MEASURED','VERIFIED'))
+        self.assertEqual(len(first['joints']),17)
+        self.assertNotIn('x_m',first)
+        self.assertEqual(second['range_quality'],'ESTIMATED')
+        self.assertNotIn('map_quality',second)
+        for depth,quality in ((None,'MEASURED'),(True,'MEASURED'),(.1,'MEASURED'),(4.2,'MEASURED'),
+                              (float('nan'),'MEASURED'),(.8,'UNAVAILABLE'),(.8,'bad')):
+            raw['detections']=[dict(box,depth_m=depth,range_quality=quality,map_quality='VERIFIED')]
+            item=json.loads(overlay_packet(raw,S,4))['detections'][0]
+            self.assertNotIn('depth_m',item)
+            self.assertEqual(item['range_quality'],'UNAVAILABLE')
+            self.assertEqual(item['map_quality'],'UNAVAILABLE')
+            self.assertEqual(len(item['joints']),17)
+
     def test_edge_boxes_survive_every_metadata_validation_hop(self):
         from mediassist.media_runtime import overlay_value,overlay_packet
         value=dict(status='OK',width=640,height=480,captured_at=datetime.now(timezone.utc).isoformat(),
@@ -211,10 +269,38 @@ class OverlayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(best['joints']),16)
         self.assertNotIn(4,{point[0] for point in best['joints']})
 
+    async def test_overlay_waiter_wakes_on_ros_thread_coalesces_and_detaches(self):
+        from mediassist.media_bridge import CameraSource
+        source=object.__new__(CameraSource)
+        source.overlay_lock=threading.Lock()
+        source.overlay=source.overlay_waiter=None
+        source.overlay_revision=0
+        def send(state):
+            value=dict(status=state,width=640,height=480,captured_at=datetime.now(timezone.utc).isoformat(),detections=[])
+            source.overlay_seen(SimpleNamespace(data=json.dumps(value)))
+        task=asyncio.create_task(source.next_overlay(-1))
+        await asyncio.sleep(0)
+        self.assertIsNotNone(source.overlay_waiter)
+        await asyncio.to_thread(send,'OK')
+        version,value=await asyncio.wait_for(task,1.)
+        self.assertEqual((version,value['status']),(1,'OK'))
+        send('PAUSED')
+        send('DEGRADED')
+        version,value=await source.next_overlay(version)
+        self.assertEqual((version,value['status']),(3,'DEGRADED'))
+        wait=asyncio.create_task(source.next_overlay(version))
+        await asyncio.sleep(0)
+        wait.cancel()
+        await asyncio.gather(wait,return_exceptions=True)
+        self.assertIsNone(source.overlay_waiter)
+
     async def test_slow_overlay_transport_cannot_accumulate_a_retry_queue(self):
         from mediassist.media_bridge import Bridge
         value=dict(status='OK',width=640,height=480,captured_at=datetime.now(timezone.utc).isoformat(),detections=[])
-        bridge=object.__new__(Bridge);bridge.source=SimpleNamespace(latest_overlay=lambda:(1,value))
+        async def next_overlay(revision):
+            if revision==1:await asyncio.Future()
+            return 1,value
+        bridge=object.__new__(Bridge);bridge.source=SimpleNamespace(next_overlay=next_overlay)
         attempts=[]
         async def blocked(*a,**k):attempts.append(k);await asyncio.Future()
         task=asyncio.create_task(bridge.overlays(SimpleNamespace(local_participant=SimpleNamespace(publish_data=blocked)),S))

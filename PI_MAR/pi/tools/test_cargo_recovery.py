@@ -150,6 +150,15 @@ class SweepTests(unittest.TestCase):
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def test_correction_requires_verified_localization_at_every_sample(self):
+        a=CargoRecovery();a.localization_required=True;a._check_graph=Mock()
+        a._navigation_context=Mock(return_value=True);a.health=Mock(return_value={'sensors_ready':True})
+        data=dict(map_pose={'fresh':True,'value':{}},gate={'age_sec':.1},localization={'reason':'LOCALIZED'})
+        a.telemetry=Mock(return_value=data)
+        self.assertEqual(a._cargo_pose(),(data,{}))
+        data['localization']['reason']='TRACKING_SCAN_GRACE'
+        with self.assertRaisesRegex(StepError,'LOCALIZATION_NOT_READY'):a._cargo_pose()
+
     async def test_retry_budget_resets_only_after_continuous_verified_translation(self):
         a=CargoRecovery();a.node=Mock();a.localization_recovery_attempts=2
         ready={'localization':{'ready':True,'reason':'LOCALIZED'},'map_pose':{'fresh':True}}
@@ -563,7 +572,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         a._cargo_pose.side_effect=[origin,({},dict(x_m=-.06,y_m=0.,yaw_rad=0.))]
         a._cargo_clear=lambda p,d,y,**kw:(d>0. or (p['x_m']<0. and kw['turn_delta']<0.),maneuver_points(p,d,y,**kw))
         await a._cargo_prepare_final_heading({},'A')
-        a._cargo_reverse.assert_awaited_once_with(.06,{})
+        a._cargo_reverse.assert_awaited_once_with(.06,{'max_speed_mps':.08})
         a._cargo_rotate.assert_not_awaited()
         self.assertTrue(a.cargo_arrival_reposition_used)
         self.assertEqual(a.cargo_final_turn_sign,-1.)
@@ -574,7 +583,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         a._cargo_clear=lambda p,d,y,**kw:(d>0.,maneuver_points(p,d,y,**kw))
         with self.assertRaisesRegex(StepError,'FINAL_ALIGNMENT_BLOCKED'):
             await a._align_arrival_heading({},'A')
-        a._cargo_reverse.assert_awaited_once_with(.06,{})
+        a._cargo_reverse.assert_awaited_once_with(.06,{'max_speed_mps':.08})
         a._finish_heading.assert_not_awaited()
 
     async def test_final_retreat_must_not_leave_arrival_tolerance_or_repeat(self):

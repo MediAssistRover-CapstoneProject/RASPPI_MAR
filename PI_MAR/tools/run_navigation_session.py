@@ -13,7 +13,34 @@ from mediassist.worker_config import load
 from configure_mapping import stopped_configuration
 from configure_localization import nav_parameters
 
-def prepare(config,session_id=None,arrival_mode='POSITION_THEN_SPIN',load_profile=None,voice_chat=None,patrol_fall=None,fall_monitor=None,travel_policy='FORWARD_PATH',restricted_monitor=None):
+def travel_policy_for(hw, requested=None):
+    """CLI and saved choices win. Only commissioned M1s default to DWB."""
+    if requested is not None:
+        return requested
+    if 'travel_policy' in hw['navigation']:
+        return hw['navigation']['travel_policy']
+    motion=hw['motion']
+    braking=motion.get('lidar_braking') or {}
+    if (motion.get('chassis_model')=='MENTORPI_M1_MECANUM'
+            and all(motion.get(k) is True for k in
+                    ('commissioned','cart_footprint_validated','watchdog_validated','allow_strafe'))
+            and braking.get('vehicle')=='rigid' and braking.get('enabled') is True
+            and braking.get('include_points') is True):
+        return 'HOLONOMIC'
+    return 'FORWARD_PATH'
+
+
+def reverse_limit_for(motion):
+    if motion.get('allow_reverse') is not True:
+        return 0.
+    return min(motion.get('max_reverse_speed_mps',.10),
+               (motion.get('lidar_braking') or {}).get('max_reverse_mps',.10))
+
+
+def prepare(config,session_id=None,arrival_mode=None,load_profile=None,voice_chat=None,patrol_fall=None,fall_monitor=None,travel_policy=None,restricted_monitor=None):
+    cfg,hw=load(config)
+    if arrival_mode is None:arrival_mode=hw['navigation'].get('arrival_mode','POSITION_THEN_SPIN')
+    travel_policy=travel_policy_for(hw,travel_policy)
     if arrival_mode not in ('POSITION_ONLY','POSITION_THEN_SPIN'):raise ValueError('Unsupported arrival mode')
     if travel_policy not in ('FORWARD_PATH','HOLONOMIC'):raise ValueError('Unsupported travel policy')
     position_only=arrival_mode=='POSITION_ONLY'
@@ -26,7 +53,6 @@ def prepare(config,session_id=None,arrival_mode='POSITION_THEN_SPIN',load_profil
         raise RuntimeError('BUILD_FORWARD_PIVOT_NAVIGATION_FIRST: bash tools/build_navigation_bt.sh')
     os.environ['LD_LIBRARY_PATH']=str(native)+os.pathsep+os.environ.get('LD_LIBRARY_PATH','')
     os.environ['AMENT_PREFIX_PATH']=str(prefix)+os.pathsep+os.environ.get('AMENT_PREFIX_PATH','')
-    cfg,hw=load(config)
     if voice_chat is not None:cfg['voice_chat']['enabled']=voice_chat
     if patrol_fall is not None:
         settings=cfg['ai'].setdefault('patrol_fall', {})
@@ -46,8 +72,7 @@ def prepare(config,session_id=None,arrival_mode='POSITION_THEN_SPIN',load_profil
         read_token(settings['token_file'])
     cfg,hw,geometry=session_geometry(cfg,hw,load_profile)
     mecanum=hw['motion'].get('chassis_model')=='MENTORPI_M1_MECANUM' and hw['motion'].get('allow_strafe') is True
-    # Routine travel faces the path; chassis capability alone must not select
-    # fixed-yaw strafing. Collision-checked escape XY keeps its hardware limits.
+    # DWB can choose a safer side or reverse approach without rewriting cmd_vel.
     holonomic=travel_policy=='HOLONOMIC'
     if holonomic and not (mecanum and hw['motion'].get('lidar_braking') is not None):
         raise ValueError('Holonomic travel requires the Mecanum chassis and lidar braking')
@@ -72,9 +97,10 @@ def prepare(config,session_id=None,arrival_mode='POSITION_THEN_SPIN',load_profil
     base=yaml.safe_load(Path('/home/ubuntu/ros2_ws/src/navigation/config/nav2_params.yaml').read_text())
     controller=yaml.safe_load(Path('/home/ubuntu/ros2_ws/src/navigation/config/nav2_controller_dwb.yaml').read_text())
     if not Path('/opt/ros/humble/lib/libnav2_smac_planner.so').is_file():raise RuntimeError('SMAC_PLANNER_NOT_INSTALLED')
-    reverse=hw['motion']['max_reverse_speed_mps'] if hw['motion'].get('allow_reverse') else 0.
-    required='libdwb_core.so' if holonomic else 'libnav2_regulated_pure_pursuit_controller.so'
-    if not Path('/opt/ros/humble/lib',required).is_file():raise RuntimeError('NAVIGATION_CONTROLLER_NOT_INSTALLED: '+required)
+    reverse=reverse_limit_for(hw['motion']) if holonomic else 0.
+    libraries=('libdwb_core.so','libdwb_critics.so') if holonomic else ('libnav2_regulated_pure_pursuit_controller.so',)
+    for required in libraries:
+        if not Path('/opt/ros/humble/lib',required).is_file():raise RuntimeError('NAVIGATION_CONTROLLER_NOT_INSTALLED: '+required)
     params=nav_parameters(nav2_params(base,controller,polygon,
         speed=min(hw['navigation'].get('max_speed_mps',.25),hw['max_speed_mps']),
         angular=min(2. if mecanum else .6,hw['navigation'].get('max_angular_speed_rps',.8 if mecanum else .6),hw['motion']['max_angular_speed_rps']),
@@ -83,11 +109,11 @@ def prepare(config,session_id=None,arrival_mode='POSITION_THEN_SPIN',load_profil
         position_only=position_only,path_tracking=not holonomic,
         full_footprint_search=not holonomic and (mecanum or geometry['profile']=='cargo'),
         holonomic_move=holonomic,reverse_limit=reverse),hardware)
-    if not holonomic and mecanum:
-        # Retain the saved map's door detail in the footprint planner rather
-        # than quantizing a 2.5 cm survey into the vendor's 5 cm default grid.
+    if mecanum:
+        # Retain doorway detail for both global planners. DWB's rolling
+        # window keeps its tuned resolution and matching footprint cost.
         resolution=float(meta['resolution_m_per_pixel'])
-        for name in ('global_costmap','local_costmap'):
+        for name in (('global_costmap',) if holonomic else ('global_costmap','local_costmap')):
             params[name][name]['ros__parameters']['resolution']=resolution
     (root/'nav2.yaml').write_text(yaml.safe_dump(params,sort_keys=False),encoding='utf-8')
     write_private(root/'hardware.json',json.dumps(hardware,indent=2))
@@ -111,7 +137,9 @@ def prepare(config,session_id=None,arrival_mode='POSITION_THEN_SPIN',load_profil
         raise RuntimeError('LOCALIZATION_RAM_OWNER_MISMATCH')
     status_root.mkdir(mode=0o700,exist_ok=True)
     runtime['localization']={**runtime.get('localization',{}),
-        'enabled':True,'mode':'manual','map_id':map_id,
+        # Only a current BE descriptor may switch this to GLOBAL or SEED.
+        'enabled':True,'mode':'manual','scan_bootstrap':True,'map_id':map_id,
+        'publish_metrics':descriptor.get('localizationMetrics') is True,
         'map_asset_hash':meta['asset_hash'],'status_file':str(status_root/(session_id+'-'+root.name+'.json'))}
     runtime['mapping']['enabled']=False
     runtime['enabled_step_types']=list(dict.fromkeys([*runtime['enabled_step_types'],'MOVE']))
@@ -122,9 +150,9 @@ def prepare(config,session_id=None,arrival_mode='POSITION_THEN_SPIN',load_profil
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--config',type=Path,default=ROOT/'pi/config/mqtt.worker.json');p.add_argument('--session-id')
-    p.add_argument('--arrival-mode',choices=['POSITION_ONLY','POSITION_THEN_SPIN'],default='POSITION_THEN_SPIN')
-    p.add_argument('--travel-policy',choices=['FORWARD_PATH','HOLONOMIC'],default='FORWARD_PATH',
-                   help='Travel policy for this new session: face the path by default; HOLONOMIC permits routine strafing')
+    p.add_argument('--arrival-mode',choices=['POSITION_ONLY','POSITION_THEN_SPIN'])
+    p.add_argument('--travel-policy',choices=['FORWARD_PATH','HOLONOMIC'],
+                   help='Override the saved policy. HOLONOMIC prefers forward progress and allows sideways or authorized reverse motion.')
     p.add_argument('--load-profile',choices=['bare','cargo'],help='Override saved-map load geometry; mapping configuration is unchanged')
     p.add_argument('--voice-chat',action=argparse.BooleanOptionalAction,default=None,
                    help='Override the managed idle wake/chat listener for this session only')
@@ -153,9 +181,10 @@ def main():
 def run_session(a):
     with stopped_configuration(a.config):root,client,descriptor=prepare(a.config,a.session_id,a.arrival_mode,a.load_profile,a.voice_chat,a.patrol_fall,a.fall_monitor,a.travel_policy,a.restricted_monitor)
     print('NAVIGATION_SESSION:',descriptor['sessionId'],'MAP:',descriptor['mapId'])
-    print('Base configuration preserved. Waiting for initial pose/global localization from the map UI; no goal sent.')
+    print('INITIALIZATION:',descriptor.get('initialization',{}).get('mode','MANUAL'),
+          'Wait for verified pose. Manual seed available on map UI. No goal sent.')
     navigation=json.loads((root/'worker.json').read_text())['navigation_runtime']
-    print('ARRIVAL_MODE:',a.arrival_mode,'TRAVEL_POLICY:',navigation['travel_policy'],'CONTROLLER:',navigation['controller'])
+    print('ARRIVAL_MODE:',navigation['arrival_mode'],'TRAVEL_POLICY:',navigation['travel_policy'],'CONTROLLER:',navigation['controller'])
     print('NAVIGATION_GEOMETRY:',json.dumps(navigation['geometry']))
     process=None
     try:

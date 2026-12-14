@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from .contracts import StepError
 from .fall_depth import measure_person, project_ground
+from .fall_ranging import clear_view
 from .navigation_zones import signed_distance
 from .patrol_sensing import inside_intrusion_margin, intrusion_margin
 
@@ -77,7 +78,7 @@ class SharedRestrictedMonitor:
                 measured=measure_person(pair,person.get('keypoints'),self.observer.config['depth'])
                 feet=project_ground(measured,tf.transform,self.observer.config['depth']['floor_z_m'],individual=True) if measured else None
             except (StepError,ValueError,TypeError):continue
-            if feet:
+            if feet and all(clear_view(adapter.worker,tf.transform,foot) for foot in feet):
                 session=self.observer.adapter.worker['navigation_session']
                 for foot in feet:
                     foot.update(capturedAt=captured_at,navigationSessionId=revision[0],initializationRevision=revision[1],
