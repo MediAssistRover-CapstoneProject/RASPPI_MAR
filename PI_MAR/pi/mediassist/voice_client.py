@@ -223,6 +223,17 @@ class VoiceClient:
             raise StepError('VOICE_STAFF_QUESTION_INVALID_RESPONSE')
         return value
 
+    def walking_directions(self, interaction_id, session, action):
+        room, point = action.get('room_id'), action.get('endpoint_id')
+        if bool(room) == bool(point):
+            raise StepError('VOICE_INVALID_DESTINATION')
+        body = dict(navigationSessionId=session['sessionId'], mapId=session['mapId'],
+                    mapAssetHash=session['mapAssetHash'], initializationRevision=session['initialization']['revision'])
+        body['roomId' if room else 'endpointId'] = str(uuid.UUID(room or point))
+        path = '/api/v1/pi/voice/interactions/' + str(uuid.UUID(interaction_id)) + '/directions'
+        _, _, raw = self.request(path, json.dumps(body).encode(), 'application/json', timeout=8)
+        return self.value(raw)
+
     def availability(self,interaction_id=None):
         path='/api/v1/pi/voice/availability'
         if interaction_id is not None:
