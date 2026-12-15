@@ -444,6 +444,31 @@ và nguồn tài liệu được ghi vào BE qua `/api/v1/pi/voice/*`. Pi chỉ 
 bộ đếm của phiên để đóng phiên bị gián đoạn, không giữ transcript trên đĩa.
 File bíp và WAV TTS là âm thanh hệ thống, được xóa khi phát xong/hủy.
 
+### Chỉ đường bằng giọng nói khi robot đứng yên
+
+Triển khai theo thứ tự BE_MAR, AI_VOICE rồi RASPPI_MAR. Cập nhật cả module
+`voice_directions.py` cùng các file voice của Pi. Không cần đổi giao diện hay tạo
+workflow riêng để chỉ đường. Phiên navigation phải định vị được robot trên
+bản đồ đang hoạt động. Phòng và điểm đến cần công khai, đang hoạt động, có
+lối đi trên cùng bản đồ. Điểm độc lập chỉ cần đáp ứng các điều kiện của điểm.
+
+Khi nghe “Phòng xét nghiệm ở đâu?” hoặc tên một địa điểm, AI tra danh mục
+của phiên. Pi gửi mã phòng hoặc điểm đến tới
+`POST /api/v1/pi/voice/interactions/{interactionId}/directions`. Backend dùng
+vị trí MQTT tối đa hai giây tuổi và bản đồ đã lưu, ưu tiên điểm mặc định
+của phòng rồi tìm điểm khác trong phòng nếu đường bị chặn. Khoảng cách
+tính bằng cm và không phản ánh vật cản tạm thời ngoài bản đồ.
+
+Robot đề nghị người nghe nhìn cùng hướng với robot. Sau mỗi đoạn rẽ, trái
+và phải tính theo hướng người nghe đang đi. Khi robot hỏi “Bạn đã biết đường
+đi chưa?”, trả lời “có” để kết thúc hoặc “chưa” để nghe chậm hơn. Sau khi
+đọc lại, robot chờ ba giây rồi hỏi. Nếu im lặng ba giây, robot hỏi thêm một lần.
+Nếu vẫn chưa hiểu sau hai lần đọc lại, robot hỏi riêng xem có muốn được dẫn đi
+khi chức năng dẫn đi sẵn sàng. Chỉ xác nhận câu hỏi riêng này mới gửi yêu cầu
+di chuyển. Mọi lần chỉ đường tại chỗ đều dùng được khi tắt `actions_enabled`.
+
+### Dẫn bệnh nhân đến điểm đã xác nhận
+
 Để bật lệnh di chuyển, đặt `actions_enabled=true` trong file private
 `/home/ubuntu/mar-secrets/voice-ai.json`; `navigation_speed_mps` mặc định 0,35,
 được chọn trong 0,1..0,35 m/s cho lượt thử voice. Trên HTML bấm **Chuẩn bị

@@ -89,7 +89,6 @@ class VoiceActions:
         return value
 
     def conversation_catalog(self):
-        if not self.enabled:return {}
         try:return self.catalog()
         except (StepError,OSError):return {}
 
@@ -108,6 +107,9 @@ class VoiceActions:
                 return 'Chưa có phiên bản đồ đang mở. Bạn vui lòng mở phiên navigation trước.'
             raise
         session=catalog['navigationSession']
+        directions_context=action.get('directions_context')
+        if directions_context and session_context(session)!=directions_context:
+            return CHANGED_REPLY
         if catalog.get('robotAvailable') is False:
             return 'Tôi đang thực hiện một nhiệm vụ. Bạn vui lòng chờ nhiệm vụ kết thúc.'
         expected=self.be.cfg.get('navigation_session')
@@ -126,6 +128,8 @@ class VoiceActions:
             labels=', '.join(str(p.get('endpointCode')) for p in catalog['endpoints'][:10])
             return ('Tôi chưa xác định được một điểm đến duy nhất. Các điểm trên map là '+labels+'. Bạn hãy nói rõ điểm cần tới.')[:500]
         point=endpoints[0]
+        if directions_context and point.get('directionsAvailable') is not True:
+            return 'Điểm đến này không còn khả dụng để dẫn đường.'
         if point['endpointId']==replaces_endpoint_id:
             return 'Tôi chưa xác định được điểm đến mới. Bạn vui lòng nói rõ điểm mới cần tới.'
         destination=point.get('spokenLabel') or point.get('roomName')
@@ -137,6 +141,7 @@ class VoiceActions:
         self.pending=dict(body=body,key=str(uuid.uuid4()),expires=time.monotonic()+60,
                           context=session_context(session),invited=False,
                           replaces_destination=replaces_endpoint_id is not None,
+                          from_directions=bool(directions_context),
                           staff_navigation=action.get('staff_navigation') is True,
                           staff_question=action.get('staff_question'))
         if action.get('staff_navigation') is True:
@@ -210,7 +215,9 @@ class VoiceActions:
                              session['state'],session['initialization']['revision'])
                 if await wait():continue
                 return waiting()
-            if not any(p.get('endpointId')==pending['body']['endpointId'] and p.get('mapId')==session['mapId'] for p in catalog['endpoints']):
+            if not any(p.get('endpointId')==pending['body']['endpointId'] and p.get('mapId')==session['mapId']
+                       and (not pending.get('from_directions') or p.get('directionsAvailable') is True)
+                       for p in catalog['endpoints']):
                 self.pending=None
                 return 'Điểm đến đã bị xóa hoặc ngưng sử dụng. Tôi chưa gửi nhiệm vụ di chuyển.',None
             if catalog.get('workflowPrepared') is not True:

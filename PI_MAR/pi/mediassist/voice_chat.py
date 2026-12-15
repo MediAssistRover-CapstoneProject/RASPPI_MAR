@@ -29,6 +29,7 @@ from .store import utcnow
 from .voice_capture import recording_cue
 from .voice_client import MAX_WAV, VoiceClient, VoiceHTTPS
 from .voice_actions import ASK_MORE_REPLY, VoiceActions, changes_destination, refuses_navigation, words
+from .voice_directions import DirectionsDialog
 
 INTRO='Xin chào, tôi là MAR. Bạn cần hỗ trợ gì tại khoa ngoại trú?'
 GOODBYE='Phiên trò chuyện đã kết thúc. Khi cần hỗ trợ, hãy nói Mờ A.'
@@ -220,12 +221,12 @@ class AiClient:
             raise StepError('STT_NO_RELIABLE_SPEECH')
         return text
 
-    def synthesize(self, text):
+    def synthesize(self, text, *, slow=False):
         profile=dict(self.profile) if self.profile else None
         key=(text,json.dumps(profile,sort_keys=True,ensure_ascii=False))
         if key in self.public_audio:
             return self.public_audio[key]
-        body = json.dumps({'text': text, 'language': 'vi','speech_profile':profile}, ensure_ascii=False).encode()
+        body = json.dumps({'text': text, 'language': 'vi','speech_profile':profile,'slow':slow}, ensure_ascii=False).encode()
         raw, mime = self.speech_request('/api/robot/speech/synthesize', body, 'application/json', MAX_WAV)
         if mime not in ('audio/wav', 'audio/x-wav') or not raw.startswith(b'RIFF'):
             raise StepError('VOICE_AI_INVALID_SPEECH')
@@ -235,11 +236,11 @@ class AiClient:
                 self.public_audio.pop(next(iter(self.public_audio)))
         return raw
 
-    def open_speech_stream(self,text,profile_snapshot=_PROFILE_CURRENT):
+    def open_speech_stream(self,text,profile_snapshot=_PROFILE_CURRENT,*,slow=False):
         profile=(dict(self.profile) if self.profile else None) if profile_snapshot is _PROFILE_CURRENT else profile_snapshot
         cached=self.public_pcm.get((text,json.dumps(profile,sort_keys=True,ensure_ascii=False)))
         if cached:return _CachedPCM(cached),'cache-'+str(uuid.uuid4())
-        body=json.dumps({'text':text,'language':'vi','speech_profile':profile},ensure_ascii=False).encode()
+        body=json.dumps({'text':text,'language':'vi','speech_profile':profile,'slow':slow},ensure_ascii=False).encode()
         request_id=str(uuid.uuid4())
         req=urllib.request.Request(self.base+'/api/robot/speech/synthesize/stream',data=body,headers={
             'Authorization':'Bearer '+self.token,'Content-Type':'application/json','X-Request-ID':request_id})
@@ -401,8 +402,10 @@ class TurnCapture:
     END_SILENCE = 22
     KEEP_TAIL = 4
 
-    def __init__(self, detector, max_seconds):
+    def __init__(self, detector, max_seconds, *, short_reply=False):
         from .voice_wake import PcmConditioner
+        # Never lower the threshold for motion confirmation.
+        self.min_voiced = 4 if short_reply else self.MIN_VOICED
         self.detector = detector
         self.conditioner=PcmConditioner()
         self.max_frames = int(max_seconds / self.FRAME_SEC)
@@ -437,7 +440,7 @@ class TurnCapture:
             return None
         trim = max(0, self.quiet - self.KEEP_TAIL)
         end = len(self.frames) - trim
-        if self.voiced >= self.MIN_VOICED:
+        if self.voiced >= self.min_voiced:
             return b''.join(self.frames[:end])
         # A short noise burst must not hold the mic open until the 15 s cap.
         self.frames.clear()
@@ -458,7 +461,7 @@ async def stop_process(proc):
         await proc.communicate()
 
 
-async def listen(player,start_timeout=8,max_seconds=15):
+async def listen(player,start_timeout=8,max_seconds=15,*,short_reply=False):
     """Read ALSA raw PCM to bounded RAM and stop on a speech pause."""
     try:
         import webrtcvad
@@ -467,7 +470,7 @@ async def listen(player,start_timeout=8,max_seconds=15):
     recorder=shutil.which('arecord');output=shutil.which('aplay')
     if not recorder or not output:raise StepError('VOICE_ALSA_TOOLS_MISSING')
     device=audio_device(player.cfg);rate=16000
-    segmenter = TurnCapture(webrtcvad.Vad(1), max_seconds)
+    segmenter = TurnCapture(webrtcvad.Vad(1), max_seconds, short_reply=short_reply)
     async with player.lock:
         with tempfile.TemporaryFile() as diagnostic:
             proc=await asyncio.create_subprocess_exec(recorder,'-q','-D',device,'-t','raw','-f','S16_LE','-r',str(rate),'-c','1',
@@ -508,7 +511,7 @@ async def listen(player,start_timeout=8,max_seconds=15):
     return raw.getvalue()
 
 
-async def play_stream(player,ai,text,on_playback_start=None):
+async def play_stream(player,ai,text,on_playback_start=None,*,slow=False):
     """Feed one complete neural utterance into ALSA with bounded PCM buffering.
 
     The provider is asked for the whole sentence once. Network reads are small
@@ -523,7 +526,7 @@ async def play_stream(player,ai,text,on_playback_start=None):
     started=time.monotonic();prefix=bytearray();remainder=b''
     gain=playback_volume(player.cfg)/100
     try:
-        opening=asyncio.create_task(asyncio.to_thread(ai.open_speech_stream,text))
+        opening=asyncio.create_task(asyncio.to_thread(ai.open_speech_stream,text,**({'slow':True} if slow else {})))
         try:
             response,request_id=await asyncio.shield(opening)
         except asyncio.CancelledError:
@@ -601,7 +604,7 @@ async def play_stream(player,ai,text,on_playback_start=None):
             response.close() if response.response.isclosed() else response.abort()
 
 
-async def say(player,text,log_transcripts=True,ai=None):
+async def say(player,text,log_transcripts=True,ai=None,*,slow=False):
     if log_transcripts:print('MAR:',text,flush=True)
     text = text[:500]
     started = time.monotonic()
@@ -616,7 +619,7 @@ async def say(player,text,log_transcripts=True,ai=None):
     if ai is not None:
         if getattr(ai,'supports_stream',False) and not ai.cached_speech(text):
             try:
-                await play_stream(player,ai,text,audio_started)
+                await play_stream(player,ai,text,audio_started,slow=slow)
                 logging.info('VOICE_TTS_TIMING engine=ai-stream first_audio_ms=%d played_ms=%d chars=%d',
                              round((first_audio-started)*1000),round((time.monotonic()-first_audio)*1000),len(text))
                 return
@@ -624,14 +627,14 @@ async def say(player,text,log_transcripts=True,ai=None):
                 if getattr(error,'playback_started',False):raise
                 logging.info('VOICE_TTS_FALLBACK code=%s',error.code)
         try:
-            audio = await asyncio.to_thread(ai.synthesize,text)
+            audio = await asyncio.to_thread(ai.synthesize,text,**({'slow':True} if slow else {}))
         except StepError as error:
             logging.info('VOICE_TTS_FALLBACK code=%s',error.code)
     if audio is not None:
         source = 'ai-direct'
         await player.play_wav(audio, volume=playback_volume(player.cfg), on_playback_start=audio_started)
     else:
-        await player.speak(dict(action='SPEAK',prompt_key='VOICE_CHAT',data=dict(text=text,language_code='vi',volume=playback_volume(player.cfg),speed_wpm=150)),
+        await player.speak(dict(action='SPEAK',prompt_key='VOICE_CHAT',data=dict(text=text,language_code='vi',volume=playback_volume(player.cfg),speed_wpm=120 if slow else 150)),
                            on_playback_start=audio_started)
     if first_audio is not None:
         logging.info('VOICE_TTS_TIMING engine=%s first_audio_ms=%d played_ms=%d chars=%d', source,
@@ -736,8 +739,11 @@ async def _conversation(worker,config_path,start_now=True,once=True,max_turns=10
     if health.get('state')!='READY':raise StepError('VOICE_AI_NOT_READY')
     ai.supports_stream=health.get('speech_stream') is True
     speech_ai = ai if health.get('direct_speech') is True else None
-    async def speak(text):
-        await say(player,text,log_transcripts,speech_ai)
+    async def speak(text, *, slow=False):
+        if slow:
+            await say(player,text,log_transcripts,speech_ai,slow=True)
+        else:
+            await say(player,text,log_transcripts,speech_ai)
     async def phrase_staff(text,staff_result,history):
         method=getattr(ai,'phrase_staff',None)
         if not callable(method) or staff_result['code']=='BE_UNAVAILABLE':return None
@@ -764,14 +770,25 @@ async def _conversation(worker,config_path,start_now=True,once=True,max_turns=10
                     logging.info('VOICE_SPEECH_PROFILE_FALLBACK code=%s',getattr(error,'code',type(error).__name__))
             if profile is not None and speech_ai is not None:
                 speech_ai.speech_profile(profile)
-            candidates=catalog.get('endpoints',[])[:100]
+            # AI resolves the complete catalog from the BE using this interaction ID.
+            candidates=[]
+            directions=DirectionsDialog(actions,sid,catalog.get('navigationSession'))
             hospital_information_id=catalog.get('navigationSession',{}).get('hospitalInformationId')
             await speak(INTRO)
             for _ in range(max_turns):
-                confirming=actions.pending is not None or awaiting_more_help
+                confirming=actions.pending is not None or awaiting_more_help or directions.waiting
                 timeout=worker.get('voice_chat',{}).get('confirmation_timeout_sec',20) if confirming else start_timeout
-                raw=await listen(player,start_timeout=timeout)
+                if directions.waiting:timeout=3
+                if directions.state=='WAITING_DIRECTION_CONFIRMATION':
+                    raw=await listen(player,start_timeout=timeout,short_reply=True)
+                else:
+                    raw=await listen(player,start_timeout=timeout)
                 if raw is None:
+                    if directions.waiting:
+                        prompt=directions.silence_prompt()
+                        if not prompt:break
+                        await speak(prompt)
+                        continue
                     if confirming and not awaiting_more_help and confirmation_retries<1:
                         confirmation_retries+=1
                         logging.info('VOICE_CONFIRMATION_RETRY: no speech captured')
@@ -786,6 +803,11 @@ async def _conversation(worker,config_path,start_now=True,once=True,max_turns=10
                     if error.code not in ('STT_NO_RELIABLE_SPEECH','STT_TRANSCRIPT_INVALID','VOICE_CAPTURE_IS_SILENT'):
                         raise
                     print('VOICE_RETRY:',error.code,flush=True)
+                    if directions.waiting:
+                        prompt=directions.silence_prompt()
+                        if not prompt:break
+                        await speak(prompt)
+                        continue
                     await speak('Tôi chưa nghe rõ. Bạn vui lòng nói lại sau tiếng bíp.')
                     continue
                 finally:del raw
@@ -805,12 +827,17 @@ async def _conversation(worker,config_path,start_now=True,once=True,max_turns=10
                         writer.record(text,reply,result,received,'EXECUTED',None)
                         turns.extend([dict(role='user',content=text[:1000]),dict(role='assistant',content=reply)])
                         continue
+                was_asking_directions=directions.waiting
+                followup=None if ending else await directions.followup(text,speak)
                 old_endpoint=(actions.pending['body']['endpointId']
                               if actions.pending is not None and changes_destination(text) else None)
-                handled=None if ending else await actions.consume(text,speak)
+                handled=None if ending or followup else await actions.consume(text,speak)
                 if ending:
                     actions.pending=None;reply=GOODBYE
                     result=dict(intent='FAREWELL',confidence=1.,sources=[],end_session=True)
+                elif followup:
+                    result=followup
+                    reply=result['speech_text']
                 elif handled:
                     reply,request_id=handled
                     dispatched=bool(request_id)
@@ -819,6 +846,8 @@ async def _conversation(worker,config_path,start_now=True,once=True,max_turns=10
                         awaiting_more_help=True
                 else:
                     result=await asyncio.to_thread(ai.ask,sid,text,turns,candidates,hospital_information_id)
+                    if was_asking_directions and result.get('intent')=='EMERGENCY_SOS':
+                        result=dict(result,action=None,end_session=True)
                     staff_query=result.get('staff_query')
                     if isinstance(staff_query,dict) and staff_query.get('intent') in (
                             'LOCATION','NAVIGATE','EXISTENCE','DUTY'):
@@ -840,7 +869,10 @@ async def _conversation(worker,config_path,start_now=True,once=True,max_turns=10
                         result=dict(result,speech_text=GOODBYE)
                     reply=result['speech_text']
                     action=result.get('action')
-                    if action and action.get('kind') in ('NAVIGATE','ESCORT') and refuses_navigation(text):
+                    if action and action.get('kind')=='GIVE_DIRECTIONS':
+                        result=await directions.start(action,speak)
+                        reply=result['speech_text']
+                    elif action and action.get('kind') in ('NAVIGATE','ESCORT') and refuses_navigation(text):
                         reply=ASK_MORE_REPLY
                         result=dict(result,action=None,speech_text=reply)
                         awaiting_more_help=True
@@ -854,8 +886,9 @@ async def _conversation(worker,config_path,start_now=True,once=True,max_turns=10
                 answer_done=time.monotonic()
                 if not dispatched:
                     await speak(reply)
+                reply=result.get('history_text',reply)
                 writer.record(text,reply,result,received,
-                    'RESOLVED' if result.get('action') or request_id else 'EXECUTED',request_id)
+                    'RESOLVED' if actions.pending or request_id else 'EXECUTED',request_id)
                 logging.info('VOICE_TURN_TIMING stt_ms=%d answer_ms=%d playback_ms=%d confirming=%s',
                     round((stt_done-turn_started)*1000),round((answer_done-stt_done)*1000),
                     round((time.monotonic()-answer_done)*1000),confirming)
